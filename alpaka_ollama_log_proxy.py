@@ -1,0 +1,914 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+title: Alpaka Ollama Log Proxy
+author: Wolfgang Weber (WolfgangW77 on github)
+version: 5.2
+license: MIT
+description: Ollama proxy with its own request queue: listens on 127.0.0.1:11435 and hands tracked requests (chat/generate) to Ollama (127.0.0.1:11436) ONE AT A TIME — the order is decided by this proxy. Exposes queue, phases and finish reasons via GET /proxy/status and logs every exchange.
+
+Written with AI assistance (Claude by Anthropic); reviewed and maintained by the author.
+
+CHANGELOG
+---------
+v1    Pure logging proxy: 1:1 pass-through, one log file per exchange
+      under proxy-logs\\.
+v2    Per-model state tracking (active/loading) + GET /proxy/status +
+      LOG_REQUESTS switch.
+v2.1  (dropped) Binding to 0.0.0.0 for host.docker.internal; not
+      needed, since Docker Desktop traffic arrives as loopback.
+v3    Phase detection in the NDJSON stream (thinking/responding); /v1
+      paths have no detection and count as "responding" from the first
+      byte.
+v3.1  Event ring buffer (state transitions with timestamps, exposed in
+      the status as "events") + truncation detection: done_reason !=
+      "stop" or stream end without done -> console warning, NOTE block
+      in the log file, "last_truncated" in the status; a client abort
+      does not count as truncation.
+v4    Own queue: tracked POSTs are enqueued and a dispatcher hands out
+      exactly one request at a time. Strategy: affinity to the model
+      served last (arrival order), fairness cap of FAIRNESS_MAX_STREAK
+      identical models in a row or FAIRNESS_MAX_WAIT s of waiting ->
+      sticky "guaranteed" flag. The smuggled tag x_owui_tag (top level)
+      is removed and attached to the queue entry. Socket peek before
+      dispatch: clients that already left are skipped. The status
+      exposes "queue" with exact positions (predicted by strategy).
+      Cosmetics: TRUNCATED before request end, first phase always
+      recorded.
+v4.1  PhaseSniffer.finish(): evaluate the remaining buffer at stream
+      end — non-streaming responses are ONE JSON object without a
+      trailing newline and were wrongly reported as "stream without
+      done".
+v4.2  Smuggled tag also accepted (and removed) inside "options" — more
+      robust against Open WebUI's body preparation.
+v4.3  Continuation priority: if messages[] ends with role "tool", the
+      request is the follow-up round of a running tool call and gets
+      absolute priority (before affinity and guarantees) — a job with
+      tool rounds is no longer dethroned mid-flight. Queue entries
+      carry "continuation" in the status; enqueueing is logged with
+      "(continuation)".
+v4.4  /api/ps cache: a background thread refreshes the list of loaded
+      models every PS_CACHE_INTERVAL seconds; the status endpoint reads
+      ONLY the cache and never queries the upstream synchronously —
+      constant response time regardless of what Ollama is chewing on,
+      and far fewer /api/ps calls (previously one per ticker poll of
+      every active chat). Only the dispatch moment still queries fresh
+      (loading detection depends on it; a stale value could miss a
+      model switch) and updates the cache while doing so. Trigger: the
+      status line froze during a loading phase; measurements showed
+      the endpoint consistently fast from the host (the ~2 s measured
+      at first were a localhost/IPv6 resolution artifact of
+      PowerShell), but the decoupling is the cleaner architecture
+      regardless.
+v4.5  Status exposes "inflight": qid, model, tag and dispatch time of
+      the entry currently being served (or null). The smuggled tag was
+      only visible in the queue and got lost externally at dispatch;
+      the status filter (from v0.8.0) can now tell unambiguously
+      whether its own request is waiting, running or gone
+      (abort/finish) and end its ticker by itself. No other behaviour
+      changed.
+v4.6  Finish reason per call: the status exposes "recent_finished"
+      (ring buffer of the last RECENT_FINISHED_SIZE calls, newest
+      first) with qid, tag, model, reason and time. reason is "done",
+      "tool_calls" (the response contained message.tool_calls — Open
+      WebUI runs the tool and issues a follow-up round), "aborted"
+      (client abort during processing OR before dispatch) or "error"
+      (upstream unreachable, HTTP status >= 400, queue timeout);
+      "truncated" is a separate flag. Trigger: after the first call of
+      a tool run the status filter only saw "tag gone" and could not
+      distinguish abort, tool pause and end. Event list: dispatch and
+      request end now carry the # number, request end also the reason
+      in plain words; a client abort during processing therefore shows
+      up there too, not only as a NOTE in the log file. /v1 paths: no
+      sniffer, hence never "tool_calls" (only done/aborted/error).
+v4.7  Two things. (1) Service log: on start-up Alpaka writes version,
+      ports and log directory to alpaka.log next to the script, on
+      shutdown the reason (Ctrl+C, start-up failure such as a busy
+      port, unexpected error). Append-only, one line per event.
+      (2) Task marker: the status filter (from v0.11.0) marks Open
+      WebUI helper tasks (title, tag, follow-up generation ...) with
+      "x_owui_task": <task type> — doubled like the tag (top level +
+      options). The proxy removes the marker before forwarding, carries
+      it as "task" in the queue and inflight entries of the status and
+      names it in the event list ("enqueued (task: title_generation)").
+      This lets the filter say "up next — OWUI is still generating the
+      chat title" instead of "another request is still running". No
+      reordering: tasks remain equal citizens in the queue (deliberate
+      decision).
+v4.8  Task heuristic in the proxy: Open WebUI does not run the inlet
+      filters for helper tasks (finding: title request in the event
+      list without tag and without marker), so the marker from v4.7
+      never arrives. The proxy now recognises tasks itself from the
+      prompt: if the first user message (or "prompt" for /api/generate)
+      starts with "### Task:", the task sentence after it is classified
+      (title_generation, tags_generation, follow_up_generation,
+      query_generation, emoji_generation, autocomplete_generation,
+      image_prompt_generation, otherwise "task"). The x_owui_task
+      marker stays supported and takes precedence. Effect strictly
+      limited to the "task" label in status and event list — never on
+      forwarding, order or content; Continue.dev & co. are unaffected
+      (their prompts do not start with "### Task:"). Rewriting OWUI's
+      task templates loses the fine classification; "### Task:" as the
+      generic detection remains.
+v4.9  Upstream port 11436: Ollama now listens locally only, on
+      127.0.0.1:11436 (OLLAMA_HOST; the app switch "Expose Ollama to
+      the network" turned off — the switch had been overriding the
+      variable). The old port 11434 is dead; any client still pointing
+      at Ollama directly fails immediately. All traffic goes through
+      the proxy (11435). No code change apart from the constant.
+v5.0  Published as "Alpaka Ollama Log Proxy": file renamed, all
+      comments, changelog entries, event texts, console and log output
+      translated to English, AI-assistance notice added. No functional
+      change.
+v5.1  Two scheduling refinements, found in a real two-chat run.
+      (1) Stale-entry purge: the dispatcher's wait loop (every 5 s)
+      peeks at the sockets of WAITING entries and drops entries whose
+      client is already gone — event "skipped (client left while
+      waiting)", reason "aborted". Previously an aborted-while-waiting
+      request kept its queue position (wrong position display) and
+      still fed the affinity/fairness decisions until dispatch.
+      (2) Task-proof promotions: helper tasks (task label set) no
+      longer receive the wait-time guarantee and are no longer picked
+      by the fairness cap as "the other model" (the cap takes the
+      oldest non-task entry of another model; if only tasks remain it
+      does not kick in). Their base order is untouched — they just
+      never force a model switch against affinity any more. Observed
+      trigger: a four-word title generation for model B was promoted
+      by the cap and caused two model reloads around a model-A
+      request. The order prediction simulates both changes.
+v5.2  New state "dispatched": between dispatch and the first streamed
+      byte a tracked request previously reported "responding" (unless
+      loading), which the status filter could not tell apart from
+      actual generation. track_start now sets "dispatched" (or
+      "loading"), and the first chunk/parsed line switches to the real
+      phase as before. The filter (v0.13.1+) shows "Anfrage
+      zugestellt, warte auf das erste Token ..." for it; older filters
+      treat the unknown state like "responding" — nothing breaks.
+      Event list: the first phase transition is now always visible
+      (dispatched -> thinking/responding).
+
+Stop with Ctrl+C. Python standard library only.
+_forward() remains the hook for further extensions.
+"""
+
+import http.client
+import json
+import socket
+import threading
+import time
+from collections import deque
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+LISTEN_HOST, LISTEN_PORT = "127.0.0.1", 11435
+UPSTREAM_HOST, UPSTREAM_PORT = "127.0.0.1", 11436  # v4.9: Ollama local only, port 11436
+PROXY_VERSION = "5.2"
+LOG_DIR = Path(__file__).resolve().parent / "proxy-logs"
+SERVICE_LOG = Path(__file__).resolve().parent / "alpaka.log"   # v4.7
+
+LOG_REQUESTS = True
+NATIVE_PATHS = ("/api/chat", "/api/generate")
+OPENAI_PATHS = ("/v1/chat/completions", "/v1/completions")
+TRACKED_PATHS = NATIVE_PATHS + OPENAI_PATHS
+EVENT_BUFFER_SIZE = 80
+RECENT_FINISHED_SIZE = 20       # v4.6: ring buffer of finish reasons
+
+TAG_FIELD = "x_owui_tag"        # smuggled tag from the status filter
+TASK_FIELD = "x_owui_task"      # v4.7: task marker from the status filter
+TASK_PROMPT_PREFIX = "### Task:"  # v4.8: marker of OWUI task prompts
+TASK_KEYWORDS = (               # v4.8: (keyword in task sentence, label)
+    ("title", "title_generation"),
+    ("tag", "tags_generation"),
+    ("follow-up", "follow_up_generation"),
+    ("follow up", "follow_up_generation"),
+    ("search quer", "query_generation"),
+    ("emoji", "emoji_generation"),
+    ("autocomplet", "autocomplete_generation"),
+    ("image", "image_prompt_generation"),
+)
+FAIRNESS_MAX_STREAK = 5         # identical models in a row, then switch
+FAIRNESS_MAX_WAIT = 120         # seconds of waiting -> guaranteed
+QUEUE_MAX_WAIT = 900            # seconds until queue timeout (503)
+PS_CACHE_INTERVAL = 2.0         # seconds between /api/ps refreshes
+
+_counter_lock = threading.Lock()
+_counter = 0
+
+# Running requests: model name -> {"active", "state", "since"}
+_state_lock = threading.Lock()
+_models: dict = {}
+_events: deque = deque(maxlen=EVENT_BUFFER_SIZE)
+_last_truncated: dict = {}
+_recent_finished: deque = deque(maxlen=RECENT_FINISHED_SIZE)  # v4.6
+
+REASON_LABEL = {                # v4.6: plain-text labels for the event list
+    "done": "done",
+    "tool_calls": "tool call",
+    "aborted": "client abort",
+    "error": "error",
+}
+
+# /api/ps cache (v4.4)
+_ps_lock = threading.Lock()
+_ps_cache = {"models": None, "updated": 0.0}
+
+# Queue (everything under _q_cond)
+_q_cond = threading.Condition()
+_queue: list = []               # entries in arrival order
+_inflight = None                # entry currently being served
+_last_model = None              # model served last
+_streak = 0                     # how many identical models in a row
+
+
+def next_id() -> int:
+    global _counter
+    with _counter_lock:
+        _counter += 1
+        return _counter
+
+
+def log_event(model: str, text: str):
+    stamp = datetime.now().strftime("%H:%M:%S")
+    with _state_lock:
+        _events.append(f"{stamp} [{model}] {text}")
+
+
+def pretty(body: bytes) -> str:
+    if not body:
+        return "(empty)"
+    try:
+        return json.dumps(json.loads(body), indent=2, ensure_ascii=False)
+    except Exception:
+        return body.decode("utf-8", errors="replace")
+
+
+def upstream_loaded_models():
+    """Synchronous /api/ps query. Used directly only by the cache thread
+    and at the dispatch moment — never by the status endpoint."""
+    try:
+        conn = http.client.HTTPConnection(UPSTREAM_HOST, UPSTREAM_PORT, timeout=5)
+        conn.request("GET", "/api/ps")
+        resp = conn.getresponse()
+        data = json.loads(resp.read())
+        conn.close()
+        names = set()
+        for m in data.get("models", []):
+            for key in ("name", "model"):
+                if m.get(key):
+                    names.add(m[key])
+        return names
+    except Exception:
+        return None
+
+
+def refresh_ps_cache():
+    """Query fresh and update the cache; returns the result."""
+    names = upstream_loaded_models()
+    with _ps_lock:
+        _ps_cache["models"] = names
+        _ps_cache["updated"] = time.time()
+    return names
+
+
+def cached_loaded_models():
+    with _ps_lock:
+        return _ps_cache["models"]
+
+
+def ps_cache_loop():
+    """Background thread (v4.4): keeps the /api/ps cache fresh."""
+    while True:
+        refresh_ps_cache()
+        time.sleep(PS_CACHE_INTERVAL)
+
+
+def client_gone(sock) -> bool:
+    """Non-destructive peek: has the client closed the connection?"""
+    try:
+        sock.setblocking(False)
+        try:
+            data = sock.recv(1, socket.MSG_PEEK)
+            return data == b""
+        except BlockingIOError:
+            return False
+        except OSError:
+            return True
+    finally:
+        try:
+            sock.setblocking(True)
+        except OSError:
+            pass
+
+
+def record_finished(qid, tag, model: str, reason: str, truncated: bool = False):
+    """v4.6: record the finish reason of a call for the status."""
+    with _state_lock:
+        _recent_finished.appendleft({
+            "qid": qid, "tag": tag, "model": model, "reason": reason,
+            "truncated": truncated, "at": time.time(),
+            "time": datetime.now().strftime("%H:%M:%S"),
+        })
+
+
+def track_start(model: str, loading: bool, qid=None):
+    with _state_lock:
+        entry = _models.setdefault(
+            model, {"active": 0, "state": "dispatched", "since": 0}
+        )
+        entry["active"] += 1
+        active = entry["active"]
+        if active == 1:
+            entry["since"] = time.time()
+            entry["state"] = "dispatched"   # v5.2: no token yet
+        if loading:
+            entry["state"] = "loading"
+    log_event(model, f"#{qid} dispatched to Ollama (active now {active}"
+                     f"{', loading' if loading else ''})")
+
+
+def track_phase(model: str, phase: str, force: bool = False):
+    changed = False
+    with _state_lock:
+        if model in _models and (_models[model]["state"] != phase or force):
+            _models[model]["state"] = phase
+            changed = True
+    if changed:
+        log_event(model, f"phase -> {phase}")
+
+
+def track_truncated(model: str, reason: str):
+    with _state_lock:
+        _last_truncated.clear()
+        _last_truncated.update(
+            {"model": model, "reason": reason,
+             "time": datetime.now().strftime("%H:%M:%S")}
+        )
+    log_event(model, f"TRUNCATED ({reason})")
+
+
+def track_end(model: str, qid=None, reason: str = "done"):
+    with _state_lock:
+        entry = _models.get(model)
+        if not entry:
+            return
+        entry["active"] = max(0, entry["active"] - 1)
+        remaining = entry["active"]
+        if remaining == 0:
+            del _models[model]
+    log_event(model, f"#{qid} request end ({REASON_LABEL.get(reason, reason)}, "
+                     f"active now {remaining})")
+
+
+# ---------------- Queue ----------------
+
+def service_log(text: str):
+    """v4.7: service log (start-ups/shutdowns), append-only."""
+    try:
+        with SERVICE_LOG.open("a", encoding="utf-8") as fh:
+            fh.write(f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} {text}\n")
+    except Exception:
+        pass
+
+
+def _first_user_text(body_obj: dict) -> str:
+    """v4.8: text of the first user message (or "prompt")."""
+    msgs = body_obj.get("messages")
+    if isinstance(msgs, list):
+        for m in msgs:
+            if isinstance(m, dict) and m.get("role") == "user":
+                c = m.get("content")
+                if isinstance(c, list):  # multimodal: collect the text parts
+                    c = " ".join(
+                        str(p.get("text", "")) for p in c if isinstance(p, dict)
+                    )
+                return str(c or "")
+        return ""
+    prompt = body_obj.get("prompt")
+    return str(prompt) if isinstance(prompt, str) else ""
+
+
+def classify_task(body_obj: dict):
+    """v4.8: recognise an OWUI helper task from the prompt. None = no task."""
+    text = _first_user_text(body_obj).lstrip()
+    if not text.startswith(TASK_PROMPT_PREFIX):
+        return None
+    head = text[len(TASK_PROMPT_PREFIX):]
+    cut = head.find("###")            # up to the next heading
+    sentence = (head[:cut] if cut >= 0 else head[:300]).lower()
+    for word, label in TASK_KEYWORDS:
+        if word in sentence:
+            return label
+    return "task"
+
+
+def make_entry(qid, model, tag, connection, continuation=False, task=None):
+    return {
+        "qid": qid, "model": model, "tag": tag, "task": task,
+        "arrived": time.time(),
+        "event": threading.Event(), "cancelled": False,
+        "guaranteed": False, "continuation": continuation,
+        "connection": connection,
+    }
+
+
+def _purge_gone_locked():
+    """v5.1: drop waiting entries whose client already left (peek).
+    Runs under _q_cond."""
+    for e in list(_queue):
+        if client_gone(e["connection"]):
+            _queue.remove(e)
+            e["cancelled"] = True
+            e["event"].set()
+            log_event(e["model"],
+                      f"#{e['qid']} skipped (client left while waiting)")
+            record_finished(e["qid"], e["tag"], e["model"], "aborted")
+
+
+def _apply_wait_guarantees(now):
+    """120 s rule: long waiters get the sticky flag (v5.1: helper
+    tasks are exempt — they never force a model switch)."""
+    for e in _queue:
+        if e.get("task"):
+            continue
+        if not e["guaranteed"] and now - e["arrived"] >= FAIRNESS_MAX_WAIT:
+            e["guaranteed"] = True
+            log_event(e["model"],
+                      f"#{e['qid']} waited {int(now - e['arrived'])} s "
+                      f"-> guaranteed next slot")
+
+
+def _select_locked():
+    """Pick the next entry by strategy (under _q_cond).
+
+    Ranking since v4.3: 1. continuations (tool follow-up rounds)
+    absolutely, 2. guaranteed, 3. affinity with fairness cap,
+    4. arrival."""
+    if not _queue:
+        return None
+    now = time.time()
+    _apply_wait_guarantees(now)
+
+    cont = [e for e in _queue if e.get("continuation")]
+    if cont:
+        return min(cont, key=lambda e: e["arrived"])
+
+    guaranteed = [e for e in _queue if e["guaranteed"]]
+    if guaranteed:
+        return min(guaranteed, key=lambda e: e["arrived"])
+
+    same = [e for e in _queue if e["model"] == _last_model]
+    other = [e for e in _queue if e["model"] != _last_model]
+    # v5.1: the cap only ever promotes non-task entries
+    other_nontask = [e for e in other if not e.get("task")]
+    if same and other_nontask and _streak >= FAIRNESS_MAX_STREAK:
+        chosen = min(other_nontask, key=lambda e: e["arrived"])
+        chosen["guaranteed"] = True   # cap kicks in -> mark it
+        log_event(chosen["model"],
+                  f"#{chosen['qid']} fairness cap ({FAIRNESS_MAX_STREAK} "
+                  f"identical in a row) -> guaranteed next slot")
+        return chosen
+    if same:
+        return min(same, key=lambda e: e["arrived"])
+    return min(_queue, key=lambda e: e["arrived"])
+
+
+def _predict_order_locked():
+    """Simulate the expected order for the status display
+    (same ranking as _select_locked)."""
+    sim_queue = [dict(e) for e in _queue]
+    sim_last, sim_streak = _last_model, _streak
+    order = []
+    while sim_queue:
+        cont = [e for e in sim_queue if e.get("continuation")]
+        guaranteed = [e for e in sim_queue if e["guaranteed"]]
+        if cont:
+            pick = min(cont, key=lambda e: e["arrived"])
+        elif guaranteed:
+            pick = min(guaranteed, key=lambda e: e["arrived"])
+        else:
+            same = [e for e in sim_queue if e["model"] == sim_last]
+            other = [e for e in sim_queue if e["model"] != sim_last]
+            other_nontask = [e for e in other if not e.get("task")]
+            if same and other_nontask and sim_streak >= FAIRNESS_MAX_STREAK:
+                pick = min(other_nontask, key=lambda e: e["arrived"])
+            elif same:
+                pick = min(same, key=lambda e: e["arrived"])
+            else:
+                pick = min(sim_queue, key=lambda e: e["arrived"])
+        sim_streak = sim_streak + 1 if pick["model"] == sim_last else 1
+        sim_last = pick["model"]
+        order.append(pick)
+        sim_queue.remove(pick)
+    return order
+
+
+def dispatcher_loop():
+    global _inflight, _last_model, _streak
+    while True:
+        with _q_cond:
+            while _inflight is not None or not _queue:
+                _q_cond.wait(timeout=5)
+                if _queue:
+                    _purge_gone_locked()   # v5.1: drop stale waiters
+                if _inflight is None and _queue:
+                    break
+                if _queue:
+                    _apply_wait_guarantees(time.time())
+            entry = _select_locked()
+            if entry is None:
+                continue
+            _queue.remove(entry)
+            if client_gone(entry["connection"]):
+                entry["cancelled"] = True
+                entry["event"].set()
+                log_event(entry["model"],
+                          f"#{entry['qid']} skipped (client left "
+                          f"before dispatch)")
+                record_finished(entry["qid"], entry["tag"], entry["model"],
+                                "aborted")
+                continue
+            _streak = _streak + 1 if entry["model"] == _last_model else 1
+            _last_model = entry["model"]
+            entry["dispatched"] = time.time()
+            _inflight = entry
+        entry["event"].set()
+
+
+def release_inflight():
+    global _inflight
+    with _q_cond:
+        _inflight = None
+        _q_cond.notify_all()
+
+
+def status_snapshot() -> dict:
+    loaded = cached_loaded_models()   # v4.4: cache only, never synchronous
+    with _state_lock:
+        models = {
+            name: {
+                "active": e["active"],
+                "state": e["state"],
+                "busy_seconds": round(time.time() - e["since"], 1),
+            }
+            for name, e in _models.items()
+        }
+        events = list(_events)
+        truncated = dict(_last_truncated) if _last_truncated else None
+        recent_finished = [dict(f) for f in _recent_finished]
+    with _q_cond:
+        now = time.time()
+        queue = [
+            {
+                "position": i + 1,
+                "model": e["model"],
+                "tag": e["tag"],
+                "task": e.get("task"),
+                "waited_seconds": round(now - e["arrived"], 1),
+                "guaranteed": e["guaranteed"],
+                "continuation": e.get("continuation", False),
+            }
+            for i, e in enumerate(_predict_order_locked())
+        ]
+        inflight = None
+        if _inflight is not None:
+            inflight = {
+                "qid": _inflight["qid"],
+                "model": _inflight["model"],
+                "tag": _inflight["tag"],
+                "task": _inflight.get("task"),
+                "since_seconds": round(
+                    now - _inflight.get("dispatched", _inflight["arrived"]), 1
+                ),
+            }
+    return {
+        "timestamp": time.time(),
+        "models": models,
+        "total_active": sum(m["active"] for m in models.values()),
+        "loaded_models": sorted(loaded) if loaded is not None else None,
+        "inflight": inflight,
+        "queue": queue,
+        "recent_finished": recent_finished,
+        "last_truncated": truncated,
+        "events": events,
+    }
+
+
+class PhaseSniffer:
+    """Reads the forwarded NDJSON stream line by line: phases
+    (thinking/responding) and completion (done/done_reason)."""
+
+    def __init__(self, model: str):
+        self.model = model
+        self.buffer = b""
+        self.last = None
+        self.done_seen = False
+        self.done_reason = None
+        self.tool_calls_seen = False   # v4.6
+
+    def feed(self, chunk: bytes):
+        self.buffer += chunk
+        while b"\n" in self.buffer:
+            line, self.buffer = self.buffer.split(b"\n", 1)
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except Exception:
+                continue
+            if obj.get("done") is True:
+                self.done_seen = True
+                self.done_reason = obj.get("done_reason")
+                continue
+            msg = obj.get("message") or {}
+            if msg.get("tool_calls"):
+                self.tool_calls_seen = True
+            phase = None
+            if msg.get("thinking") or obj.get("thinking"):
+                phase = "thinking"
+            elif (
+                msg.get("content")
+                or msg.get("tool_calls")
+                or obj.get("response")
+            ):
+                phase = "responding"
+            if phase and phase != self.last:
+                force = self.last is None
+                self.last = phase
+                track_phase(self.model, phase, force=force)
+
+    def finish(self):
+        """Evaluate the remaining buffer at stream end (non-streaming
+        responses arrive as ONE JSON object without a trailing newline)."""
+        rest = self.buffer.strip()
+        self.buffer = b""
+        if not rest:
+            return
+        try:
+            obj = json.loads(rest)
+        except Exception:
+            return
+        if obj.get("done") is True:
+            self.done_seen = True
+            self.done_reason = obj.get("done_reason")
+        if (obj.get("message") or {}).get("tool_calls"):
+            self.tool_calls_seen = True
+
+
+class OllamaProxy(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send_json(self, obj: dict, status: int = 200):
+        payload = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(payload)
+        self.close_connection = True
+
+    def _forward(self):
+        if self.command == "GET" and self.path.rstrip("/") == "/proxy/status":
+            self._send_json(status_snapshot())
+            return
+
+        req_id = next_id()
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length) if length else b""
+
+        path_clean = self.path.rstrip("/")
+        model = None
+        tag = None
+        task = None
+        continuation = False
+        tracked = self.command == "POST" and path_clean in TRACKED_PATHS
+        if tracked:
+            try:
+                body_obj = json.loads(body)
+                model = body_obj.get("model")
+                msgs = body_obj.get("messages")
+                if isinstance(msgs, list) and msgs:
+                    continuation = (msgs[-1] or {}).get("role") == "tool"
+                changed = False
+                if TAG_FIELD in body_obj:
+                    tag = body_obj.pop(TAG_FIELD)
+                    changed = True
+                if TASK_FIELD in body_obj:
+                    task = body_obj.pop(TASK_FIELD)
+                    changed = True
+                opts = body_obj.get("options")
+                if isinstance(opts, dict) and TAG_FIELD in opts:
+                    tag = tag or opts.pop(TAG_FIELD, None)
+                    opts.pop(TAG_FIELD, None)
+                    changed = True
+                if isinstance(opts, dict) and TASK_FIELD in opts:
+                    task = task or opts.pop(TASK_FIELD, None)
+                    opts.pop(TASK_FIELD, None)
+                    changed = True
+                task = str(task)[:40] if task else None
+                if task is None:
+                    task = classify_task(body_obj)   # v4.8: heuristic
+                if changed:
+                    body = json.dumps(body_obj).encode("utf-8")
+            except Exception:
+                model = None
+        if not model:
+            tracked = False
+
+        # ---- Enqueue and wait for dispatch ----
+        if tracked:
+            entry = make_entry(req_id, model, tag, self.connection,
+                               continuation, task)
+            with _q_cond:
+                _queue.append(entry)
+                _q_cond.notify_all()
+            log_event(model, f"#{req_id} enqueued"
+                             f"{' (continuation)' if continuation else ''}"
+                             f"{' (tag ' + str(tag) + ')' if tag else ''}"
+                             f"{' (task: ' + task + ')' if task else ''}")
+            got_turn = entry["event"].wait(timeout=QUEUE_MAX_WAIT)
+            if not got_turn:
+                with _q_cond:
+                    if entry in _queue:
+                        _queue.remove(entry)
+                        _q_cond.notify_all()
+                log_event(model, f"#{req_id} queue timeout "
+                                 f"({QUEUE_MAX_WAIT} s) -> 503")
+                record_finished(req_id, tag, model, "error")
+                self._send_json(
+                    {"error": "Queue timeout in the Ollama proxy"}, 503
+                )
+                return
+            if entry["cancelled"]:
+                return  # client is gone; nothing left to do
+
+        sniffer = None
+        loading = False
+        if tracked:
+            # Dispatch: query fresh (updates the cache as a side effect) —
+            # loading detection depends on it, staleness would be risky.
+            loaded = refresh_ps_cache()
+            if loaded is not None:
+                loading = model not in loaded
+            track_start(model, loading, req_id)
+            if path_clean in NATIVE_PATHS:
+                sniffer = PhaseSniffer(model)
+
+        log_file = None
+        if LOG_REQUESTS:
+            stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+            safe_path = self.path.strip("/").replace("/", "_") or "root"
+            log_file = LOG_DIR / f"{stamp}_{req_id:04d}_{self.command}_{safe_path}.log"
+
+        fwd_headers = {
+            k: v for k, v in self.headers.items()
+            if k.lower() not in ("host", "connection", "accept-encoding", "content-length")
+        }
+
+        note = ""
+        client_abort = False
+        received = []
+        resp = None
+        trunc_reason = None
+        reason = "done"          # v4.6: finish reason
+        try:
+            conn = http.client.HTTPConnection(UPSTREAM_HOST, UPSTREAM_PORT, timeout=600)
+            try:
+                conn.request(self.command, self.path, body=body, headers=fwd_headers)
+                resp = conn.getresponse()
+            except Exception as exc:
+                reason = "error"
+                self.send_error(502, "Upstream unreachable")
+                if log_file:
+                    log_file.write_text(
+                        f"=== REQUEST {self.command} {self.path} ===\n{pretty(body)}\n\n"
+                        f"=== ERROR ===\nOllama unreachable: {exc}\n",
+                        encoding="utf-8",
+                    )
+                print(f"[{req_id:04d}] {self.command} {self.path} -> ERROR: {exc}")
+                return
+
+            if resp.status >= 400:
+                reason = "error"
+            self.send_response(resp.status)
+            self.send_header("Content-Type",
+                             resp.getheader("Content-Type") or "application/json")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+
+            first = True
+            try:
+                while True:
+                    chunk = resp.read1(65536)
+                    if not chunk:
+                        break
+                    if first and tracked:
+                        if sniffer is None:
+                            track_phase(model, "responding", force=True)
+                        first = False
+                    if sniffer is not None:
+                        sniffer.feed(chunk)
+                    received.append(chunk)
+                    try:
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                    except (BrokenPipeError, ConnectionError):
+                        client_abort = True
+                        reason = "aborted"
+                        note = ("\n=== NOTE ===\n"
+                                "Client closed the connection.\n")
+                        break
+            finally:
+                conn.close()
+
+            if sniffer is not None:
+                sniffer.finish()
+                if reason == "done" and sniffer.tool_calls_seen:
+                    reason = "tool_calls"
+
+            # Truncation check BEFORE the request is checked out (event order)
+            if sniffer is not None and not client_abort and received:
+                if sniffer.done_seen:
+                    if sniffer.done_reason and sniffer.done_reason != "stop":
+                        trunc_reason = f"done_reason: {sniffer.done_reason}"
+                else:
+                    trunc_reason = "stream ended without done"
+            if trunc_reason:
+                track_truncated(model, trunc_reason)
+                note += (f"\n=== NOTE ===\nResponse truncated "
+                         f"({trunc_reason}).\n")
+        finally:
+            if tracked:
+                track_end(model, req_id, reason)
+                record_finished(req_id, tag, model, reason,
+                                truncated=bool(trunc_reason))
+                release_inflight()
+
+        if log_file:
+            raw = b"".join(received).decode("utf-8", errors="replace")
+            log_file.write_text(
+                f"=== REQUEST {self.command} {self.path} ===\n{pretty(body)}\n\n"
+                f"=== RESPONSE Status {resp.status} ===\n{raw}\n{note}",
+                encoding="utf-8",
+            )
+        warn = f"  ⚠ TRUNCATED ({trunc_reason})" if trunc_reason else ""
+        print(f"[{req_id:04d}] {self.command} {self.path}"
+              f"{' [' + model + ']' if model else ''} -> {resp.status}, "
+              f"{sum(len(c) for c in received)} bytes{warn}")
+
+    do_GET = _forward
+    do_POST = _forward
+    do_HEAD = _forward
+    do_DELETE = _forward
+
+
+def main():
+    if LOG_REQUESTS:
+        LOG_DIR.mkdir(exist_ok=True)
+    threading.Thread(target=dispatcher_loop, daemon=True).start()
+    threading.Thread(target=ps_cache_loop, daemon=True).start()
+    try:
+        server = ThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), OllamaProxy)
+    except OSError as exc:
+        service_log(f"START FAILED Proxy v{PROXY_VERSION}: "
+                    f"{LISTEN_HOST}:{LISTEN_PORT} cannot be bound ({exc})")
+        print(f"Start failed: {LISTEN_HOST}:{LISTEN_PORT} cannot be bound ({exc})")
+        raise SystemExit(1)
+    service_log(f"START Proxy v{PROXY_VERSION} "
+                f"http://{LISTEN_HOST}:{LISTEN_PORT} -> "
+                f"http://{UPSTREAM_HOST}:{UPSTREAM_PORT}, logging "
+                f"{'on (' + str(LOG_DIR) + ')' if LOG_REQUESTS else 'off'}")
+    print(f"Alpaka Ollama Log Proxy v{PROXY_VERSION} (queue + continuation "
+          f"priority + ps cache + finish reasons + task detection) "
+          f"running: http://{LISTEN_HOST}:{LISTEN_PORT} -> "
+          f"http://{UPSTREAM_HOST}:{UPSTREAM_PORT}")
+    print(f"Status: http://{LISTEN_HOST}:{LISTEN_PORT}/proxy/status "
+          f"(reads the cache only, refreshed every {PS_CACHE_INTERVAL} s)")
+    print(f"Strategy: continuations first, then guarantees, then "
+          f"affinity (cap {FAIRNESS_MAX_STREAK} identical / "
+          f"{FAIRNESS_MAX_WAIT} s)")
+    print(f"Logging: {'on (' + str(LOG_DIR) + ')' if LOG_REQUESTS else 'off'}")
+    print(f"Service log: {SERVICE_LOG}")
+    print("Stop with Ctrl+C.")
+    stop_reason = "unexpected (main loop exited)"
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        stop_reason = "Ctrl+C"
+        print("\nStopped.")
+    except Exception as exc:
+        stop_reason = f"error: {exc!r}"
+        raise
+    finally:
+        server.server_close()
+        service_log(f"STOP  Proxy v{PROXY_VERSION} ({stop_reason})")
+
+
+if __name__ == "__main__":
+    main()

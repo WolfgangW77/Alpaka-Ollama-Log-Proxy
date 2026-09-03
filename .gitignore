@@ -1,0 +1,15 @@
+# Per-request logs: contain full prompts and responses — never commit
+proxy-logs/
+
+# Service log (start-ups/shutdowns)
+alpaka.log
+
+# Python
+__pycache__/
+*.pyc
+
+# Editors / OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
