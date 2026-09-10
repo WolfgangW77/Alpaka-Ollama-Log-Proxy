@@ -1,7 +1,7 @@
 """
 title: Ollama Status
 author: Wolfgang Weber (WolfgangW77 on github)
-version: 0.13.1
+version: 0.13.2
 license: MIT
 description: Queue status display for the Alpaka Ollama Log Proxy (v4.7 or newer): exact queue position, continuation/guarantee hints, loading/thinking/generating phase, tool pauses, stop detection via OWUI's task registry, plain-language notes for waiting helper tasks. Pipe models are excluded automatically. Status messages shown in the chat are in German.
 requirements: aiohttp
@@ -109,6 +109,14 @@ v0.13.1 Two display refinements. (1) Waiting helper tasks are named:
         stays dark until the proxy reports that state (planned for
         proxy v5.2 — older proxies simply never send it). Display
         only — scheduling untouched.
+v0.13.2 Shorter queue lines. (1) Compact form as soon as more than
+        one group is involved: "Warteschlange: 1 laufend, 2 wartend
+        (davon 1 Hilfsaufgabe) ..." — the long form stays for the
+        simple cases (only requests, or only helper tasks). (2)
+        Suffix cap: the helper-task plain text and "(Modell wird
+        geladen)" never appear together — while a helper task is
+        running, its loading state is the least important bit of the
+        line. Display only — scheduling untouched.
 """
 
 import asyncio
@@ -253,29 +261,44 @@ class Filter:
             noun = noun_pl if (wait > 1) else noun_sg
             return " und ".join(parts) + " " + noun
 
-        g_req = group(running and not running_is_task, wait_req,
-                      "Anfrage", "Anfragen")
-        g_task = group(running and running_is_task, wait_task,
-                       "Hilfsaufgabe", "Hilfsaufgaben")
+        g_req = group(running and not running_is_task, wait_req, "Anfrage", "Anfragen")
+        g_task = group(
+            running and running_is_task, wait_task, "Hilfsaufgabe", "Hilfsaufgaben"
+        )
         groups = [g for g in (g_req, g_task) if g]
-        tail = "vor deiner Anfrage" if groups[-1] is g_task else "vor deiner"
-        text = f"Warteschlange: noch {' sowie '.join(groups)} {tail}"
+        if len(groups) > 1:
+            # v0.13.2: compact form once requests and helper tasks mix
+            task_total = wait_task + (1 if running_is_task else 0)
+            bits = []
+            if running:
+                bits.append("1 laufend")
+            if wait_req + wait_task:
+                bits.append(f"{wait_req + wait_task} wartend")
+            text = (
+                f"Warteschlange: {', '.join(bits)} "
+                f"(davon {task_total} Hilfsaufgabe"
+                f"{'n' if task_total != 1 else ''})"
+            )
+        else:
+            tail = "vor deiner Anfrage" if groups[-1] is g_task else "vor deiner"
+            text = f"Warteschlange: noch {groups[0]} {tail}"
 
         # Suffixes for the running one: helper-task plain text
         # (v0.11.0) and loading hint.
         if running:
             task = inflight.get("task")
-            entry = (running_models.get(inflight.get("model"))
-                     if inflight else None)
+            entry = running_models.get(inflight.get("model")) if inflight else None
             if entry is None and running_models:
                 entry = next(iter(running_models.values()))
             loading = bool(entry) and entry.get("state") == "loading"
             if task:
+                # v0.13.2: suffix cap — plain text OR loading hint,
+                # never both
                 label = TASK_LABELS.get(
                     task, f"erledigt gerade noch eine Hilfsaufgabe ({task})"
                 )
                 text += f" — OWUI {label}"
-            if loading:
+            elif loading:
                 text += " (Modell wird geladen)"
         if guaranteed:
             text += " — garantierter Platz gesichert"
@@ -286,7 +309,7 @@ class Filter:
         state = (entry or {}).get("state")
         if state == "loading":
             return MSG_LOADING
-        if state == "dispatched":   # v0.13.1: proxy v5.2+
+        if state == "dispatched":  # v0.13.1: proxy v5.2+
             return MSG_DISPATCHED
         if state == "thinking":
             return MSG_THINKING
@@ -362,8 +385,9 @@ class Filter:
         except Exception:
             return None
 
-    async def _tick(self, key: str, model: str, tag: str, emitter,
-                    redis=None, chat_id: str = ""):
+    async def _tick(
+        self, key: str, model: str, tag: str, emitter, redis=None, chat_id: str = ""
+    ):
         started = time.time()
         last = None
         seen_tag = False
