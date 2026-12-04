@@ -1,9 +1,9 @@
-alpaka_ollama_log_proxy_v5_2#!/usr/bin/env python3
+#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
 title: Alpaka Ollama Log Proxy
 author: Wolfgang Weber (WolfgangW77 on github)
-version: 5.3
+version: 5.4
 license: MIT
 description: Ollama proxy with its own request queue: listens on 127.0.0.1:11435 and hands tracked requests (chat/generate) to Ollama (127.0.0.1:11436) ONE AT A TIME — the order is decided by this proxy. Since v5.3 it also arbitrates the GPU between Ollama and ComfyUI via a slot mechanism (acquire/heartbeat/release with lease) and offers admin clean-up endpoints (kill-tasks, unload). Exposes queue, phases and finish reasons via GET /proxy/status and logs every exchange.
 
@@ -191,7 +191,7 @@ from urllib.parse import urlsplit
 
 LISTEN_HOST, LISTEN_PORT = "127.0.0.1", 11435
 UPSTREAM_HOST, UPSTREAM_PORT = "127.0.0.1", 11436  # v4.9: Ollama local only, port 11436
-PROXY_VERSION = "5.3"
+PROXY_VERSION = "5.4"
 LOG_DIR = Path(__file__).resolve().parent / "proxy-logs"
 SERVICE_LOG = Path(__file__).resolve().parent / "alpaka.log"   # v4.7
 
@@ -227,6 +227,19 @@ SLOT_WATCH_INTERVAL = 2.0       # watchdog cycle for lease expiry
 COMFY_URL = ""                  # e.g. "http://127.0.0.1:8189"; if set, an expired
                                 # lease also fires POST /interrupt at ComfyUI
 
+# v5.4: clean handover — free the OTHER side's VRAM right before it is
+# needed, never between jobs of the same kind. Main switch with a
+# "custom" mode in which the two sub-switches below decide. These are
+# only the FIRST-START defaults: the runtime state is switchable via
+# GET/POST /proxy/handover (or the pipe's --handover flags) and
+# persists in alpaka_settings.json next to the script.
+CLEAN_HANDOVER = "off"          # "off" | "on" (both directions) | "custom"
+CLEAN_HANDOVER_FREE_COMFY = True    # custom: ComfyUI /free before a chat
+                                    # request that follows image work
+                                    # (needs COMFY_URL)
+CLEAN_HANDOVER_UNLOAD_OLLAMA = True # custom: unload Ollama models before
+                                    # an image slot is granted
+
 _counter_lock = threading.Lock()
 _counter = 0
 
@@ -261,6 +274,14 @@ _inflight = None                # entry currently being served
 _last_model = None              # model served last
 _streak = 0                     # how many identical models in a row
 _slot = None                    # v5.3: the granted GPU slot (or None)
+_comfy_dirty = False            # v5.4: image work happened since last /free
+
+# v5.4: runtime state of the clean handover (initialised from the
+# constants, overridden by alpaka_settings.json, changed via
+# POST /proxy/handover)
+_handover_lock = threading.Lock()
+_handover = {"mode": "off", "free_comfy": True, "unload_ollama": True}
+SETTINGS_FILE = Path(__file__).resolve().with_name("alpaka_settings.json")
 
 
 def next_id() -> int:
@@ -610,10 +631,140 @@ def comfy_interrupt():
                   f"lease expiry -> ComfyUI interrupt failed ({exc})")
 
 
+def load_handover_settings() -> bool:
+    """v5.4: initialise the runtime handover state from the constants,
+    then let alpaka_settings.json override them, so runtime changes
+    survive restarts. Returns True if the file supplied the state."""
+    mode = str(CLEAN_HANDOVER).strip().lower()
+    if mode not in ("off", "on", "custom"):
+        mode = "off"
+    with _handover_lock:
+        _handover["mode"] = mode
+        _handover["free_comfy"] = bool(CLEAN_HANDOVER_FREE_COMFY)
+        _handover["unload_ollama"] = bool(CLEAN_HANDOVER_UNLOAD_OLLAMA)
+    try:
+        if not SETTINGS_FILE.exists():
+            return False
+        data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+        h = data.get("handover") or {}
+        with _handover_lock:
+            if str(h.get("mode", "")).strip().lower() in ("off", "on", "custom"):
+                _handover["mode"] = str(h["mode"]).strip().lower()
+            for key in ("free_comfy", "unload_ollama"):
+                if isinstance(h.get(key), bool):
+                    _handover[key] = h[key]
+        return True
+    except Exception as exc:
+        print(f"WARNING: could not read {SETTINGS_FILE.name}: {exc}")
+        return False
+
+
+def save_handover_settings():
+    """Persist the runtime state; returns an error string or None."""
+    try:
+        with _handover_lock:
+            snap = dict(_handover)
+        SETTINGS_FILE.write_text(
+            json.dumps({"handover": snap}, indent=2) + "\n", encoding="utf-8"
+        )
+        return None
+    except Exception as exc:
+        return str(exc)
+
+
+def handover_state() -> dict:
+    """Current state plus the effective per-direction switches."""
+    with _handover_lock:
+        snap = dict(_handover)
+    if snap["mode"] == "on":
+        eff = {"free_comfy": True, "unload_ollama": True}
+    elif snap["mode"] == "custom":
+        eff = {"free_comfy": snap["free_comfy"],
+               "unload_ollama": snap["unload_ollama"]}
+    else:
+        eff = {"free_comfy": False, "unload_ollama": False}
+    snap["effective"] = eff
+    if eff["free_comfy"] and not COMFY_URL:
+        snap["note"] = ("free_comfy is on but COMFY_URL is empty -> "
+                        "that direction stays inactive")
+    return snap
+
+
+def _handover_flags():
+    """v5.4: effective (free_comfy_before_chat, unload_ollama_before_slot)."""
+    eff = handover_state()["effective"]
+    return eff["free_comfy"], eff["unload_ollama"]
+
+
+def comfy_free_request() -> int:
+    """v5.4: POST ComfyUI's native /free (unload models + clear caches).
+    Returns the HTTP status; raises on transport errors."""
+    u = urlsplit(COMFY_URL)
+    conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=30)
+    payload = json.dumps({"unload_models": True,
+                          "free_memory": True}).encode("utf-8")
+    conn.request("POST", "/free", body=payload,
+                 headers={"Content-Type": "application/json"})
+    resp = conn.getresponse()
+    resp.read()
+    conn.close()
+    return resp.status
+
+
+def clean_handover_before_chat(model):
+    """v5.4: if image work happened since the last /free, hand the GPU to
+    the chat side clean. One attempt per image session, success or not —
+    a dead ComfyUI must not add latency to every following chat."""
+    global _comfy_dirty
+    free_comfy, _ = _handover_flags()
+    if not free_comfy or not COMFY_URL:
+        return
+    with _q_cond:
+        if not _comfy_dirty:
+            return
+        _comfy_dirty = False
+    try:
+        status = comfy_free_request()
+        log_event(model, f"clean handover: ComfyUI /free before dispatch "
+                         f"(HTTP {status})")
+    except Exception as exc:
+        log_event(model, f"clean handover: ComfyUI /free failed ({exc})")
+
+
+def clean_handover_before_slot():
+    """v5.4: unload all loaded Ollama models before an image slot is
+    granted — the image job gets a clean card instead of a driver
+    eviction. Nothing is inflight here (the dispatcher serialises), so
+    the unload requests return quickly."""
+    _, unload = _handover_flags()
+    if not unload:
+        return
+    loaded = refresh_ps_cache()
+    if not loaded:
+        return
+    for name in sorted(loaded):
+        try:
+            payload = json.dumps({"model": name,
+                                  "keep_alive": 0}).encode("utf-8")
+            conn = http.client.HTTPConnection(UPSTREAM_HOST, UPSTREAM_PORT,
+                                              timeout=60)
+            conn.request("POST", "/api/generate", body=payload,
+                         headers={"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            resp.read()
+            conn.close()
+            log_event(name, "clean handover: unloaded before image slot"
+                      if resp.status < 400 else
+                      f"clean handover: unload failed (HTTP {resp.status})")
+        except Exception as exc:
+            log_event(name, f"clean handover: unload failed ({exc})")
+    refresh_ps_cache()
+
+
 def slot_watchdog_loop():
     """Background thread: expires the granted slot after LEASE_TTL seconds
     without a heartbeat and frees the inflight position."""
-    global _slot, _inflight
+    global _slot, _inflight, _comfy_dirty
     while True:
         time.sleep(SLOT_WATCH_INTERVAL)
         with _q_cond:
@@ -622,6 +773,7 @@ def slot_watchdog_loop():
                 continue
             expired = _slot
             _slot = None
+            _comfy_dirty = True          # v5.4: image work happened
             if _inflight is not None and _inflight.get("slot"):
                 _inflight = None
             _q_cond.notify_all()
@@ -819,6 +971,7 @@ class OllamaProxy(BaseHTTPRequestHandler):
         entry["event"].wait()      # unbounded (v5.3) — liveness via peek
         if entry["cancelled"]:
             return                 # client left while waiting; already logged
+        clean_handover_before_slot()                     # v5.4
         slot_id = uuid.uuid4().hex[:12]
         now = time.time()
         with _q_cond:
@@ -854,13 +1007,14 @@ class OllamaProxy(BaseHTTPRequestHandler):
             self._send_json({"ok": False, "reason": "unknown"})
 
     def _handle_release(self, obj: dict):
-        global _slot
+        global _slot, _comfy_dirty
         sid = str(obj.get("slot_id") or "")
         released = None
         with _q_cond:
             if _slot is not None and _slot["slot_id"] == sid:
                 released = _slot
                 _slot = None
+                _comfy_dirty = True      # v5.4: image work happened
                 release_needed = (_inflight is not None
                                   and _inflight.get("slot"))
         if released is None:
@@ -873,6 +1027,42 @@ class OllamaProxy(BaseHTTPRequestHandler):
                   f"{round(time.time() - released['granted'], 1)} s)")
         record_finished(released["qid"], released["tag"], SLOT_MODEL, "done")
         self._send_json({"ok": True})
+
+    def _handle_handover(self, obj: dict):
+        """v5.4: read/adjust the clean-handover switches at runtime.
+        Setting a sub-switch flips the mode to 'custom' automatically;
+        changes are persisted in alpaka_settings.json."""
+        mode = obj.get("mode")
+        if mode is not None:
+            mode = str(mode).strip().lower()
+            if mode not in ("off", "on", "custom"):
+                self._send_json({"ok": False,
+                                 "error": "mode must be off, on or custom"},
+                                400)
+                return
+        changes = []
+        with _handover_lock:
+            if mode is not None:
+                _handover["mode"] = mode
+                changes.append(f"mode={mode}")
+            switched = False
+            for key in ("free_comfy", "unload_ollama"):
+                if key in obj:
+                    _handover[key] = bool(obj[key])
+                    changes.append(
+                        f"{key}={'on' if _handover[key] else 'off'}")
+                    switched = True
+            if switched and mode is None and _handover["mode"] != "custom":
+                _handover["mode"] = "custom"
+                changes.append("mode=custom (auto)")
+        state = handover_state()
+        if changes:
+            err = save_handover_settings()
+            if err:
+                state["save_error"] = err
+            log_event("handover",
+                      "clean handover set: " + ", ".join(changes))
+        self._send_json(state)
 
     # ---------------- Admin endpoints (v5.3) ----------------
 
@@ -970,11 +1160,14 @@ class OllamaProxy(BaseHTTPRequestHandler):
         if self.command == "GET" and self.path.rstrip("/") == "/proxy/status":
             self._send_json(status_snapshot())
             return
+        if self.command == "GET" and self.path.rstrip("/") == "/proxy/handover":
+            self._send_json(handover_state())               # v5.4
+            return
         if self.command == "POST":                       # v5.3: slot + admin
             route = self.path.rstrip("/")
             if route in ("/proxy/acquire", "/proxy/heartbeat",
                          "/proxy/release", "/proxy/kill-tasks",
-                         "/proxy/unload"):
+                         "/proxy/unload", "/proxy/handover"):
                 length = int(self.headers.get("Content-Length") or 0)
                 raw = self.rfile.read(length) if length else b""
                 try:
@@ -991,6 +1184,8 @@ class OllamaProxy(BaseHTTPRequestHandler):
                     self._handle_release(obj)
                 elif route == "/proxy/kill-tasks":
                     self._handle_kill_tasks()
+                elif route == "/proxy/handover":
+                    self._handle_handover(obj)              # v5.4
                 else:
                     self._handle_unload(obj)
                 return
@@ -1073,6 +1268,7 @@ class OllamaProxy(BaseHTTPRequestHandler):
             entry["event"].wait()   # v5.3: unbounded — liveness via peek
             if entry["cancelled"]:
                 return  # client is gone; nothing left to do
+            clean_handover_before_chat(model)            # v5.4
 
         sniffer = None
         loading = False
@@ -1249,6 +1445,21 @@ def main():
           f"{'POST /interrupt at ' + COMFY_URL if COMFY_URL else 'release only (COMFY_URL not set)'}")
     print(f"Admin: /proxy/kill-tasks (abort running tracked requests), "
           f"/proxy/unload (keep_alive 0)")
+    loaded = load_handover_settings()
+    if str(CLEAN_HANDOVER).strip().lower() not in ("off", "on", "custom"):
+        print(f"WARNING: CLEAN_HANDOVER = {CLEAN_HANDOVER!r} is not "
+              f"off/on/custom -> default off")
+    st = handover_state()
+    eff = st["effective"]
+    detail = (f"ComfyUI /free before chats: "
+              f"{'on' if eff['free_comfy'] else 'off'}, "
+              f"Ollama unload before slots: "
+              f"{'on' if eff['unload_ollama'] else 'off'}")
+    src = SETTINGS_FILE.name if loaded else "file-head defaults"
+    print(f"Clean handover: {st['mode']} ({detail}) — from {src}, "
+          f"switchable via /proxy/handover")
+    if st.get("note"):
+        print("WARNING: " + st["note"])
     print(f"Logging: {'on (' + str(LOG_DIR) + ')' if LOG_REQUESTS else 'off'}")
     print(f"Service log: {SERVICE_LOG}")
     print("Stop with Ctrl+C.")
