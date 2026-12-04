@@ -1,9 +1,9 @@
 """
 title: Ollama Status
 author: Wolfgang Weber (WolfgangW77 on github)
-version: 0.13.2
+version: 0.14.0
 license: MIT
-description: Queue status display for the Alpaka Ollama Log Proxy (v4.7 or newer): exact queue position, continuation/guarantee hints, loading/thinking/generating phase, tool pauses, stop detection via OWUI's task registry, plain-language notes for waiting helper tasks. Pipe models are excluded automatically. Status messages shown in the chat are in German.
+description: Queue status display for the Alpaka Ollama Log Proxy (v4.7 or newer): exact queue position, continuation/guarantee hints, loading/thinking/generating phase, tool pauses, stop detection via OWUI's task registry, plain-language notes for waiting helper tasks and image jobs (Alpaka v5.3 GPU slots). Pipe models are excluded automatically. Status messages shown in the chat are in German.
 requirements: aiohttp
 
 Written with AI assistance (Claude by Anthropic); reviewed and maintained by the author.
@@ -117,6 +117,21 @@ v0.13.2 Shorter queue lines. (1) Compact form as soon as more than
         geladen)" never appear together — while a helper task is
         running, its loading state is the least important bit of the
         line. Display only — scheduling untouched.
+v0.14.0 Image jobs and visible loading phases (Alpaka v5.3+).
+        (1) GPU slots of the ComfyUI pipe (queue/inflight entries
+        with kind "image") are counted as their own group: long form
+        for the simple cases ("Warteschlange: noch 1 laufender
+        Bildauftrag vor deiner Anfrage ..."), compact form as soon as
+        groups mix ("... (davon 1 Bildauftrag)"), consistent with the
+        v0.13.2 rule. Older proxies never send kind — nothing
+        changes there.
+        (2) Suffix priority swapped: while the running model is
+        loading, "(Modell wird geladen)" wins over the helper-task
+        plain text; once loaded, the plain text takes over. Still
+        exactly ONE suffix, the line gets no longer — but loading
+        phases are never swallowed again (the v0.13.2 cap hid them
+        whenever a helper task was the one running).
+        Display only — scheduling untouched.
 """
 
 import asyncio
@@ -235,12 +250,16 @@ class Filter:
         running_models = st.get("models") or {}
         running = 1 if (inflight or running_models) else 0
         running_is_task = bool(inflight.get("task"))
-        # v0.13.1: split the entries ahead of ours into requests and
-        # helper tasks (queue[].task, proxy v4.7+).
+        # v0.14.0: GPU slots of the ComfyUI pipe carry kind "image"
+        running_is_img = inflight.get("kind") == "image"
+        # v0.13.1: split the entries ahead of ours into requests,
+        # helper tasks (queue[].task, proxy v4.7+) and image jobs
+        # (queue[].kind, proxy v5.3+).
         queue = st.get("queue") or []
         ahead = [q for q in queue if int(q.get("position") or 0) < pos]
-        wait_req = sum(1 for q in ahead if not q.get("task"))
-        wait_task = len(ahead) - wait_req
+        wait_img = sum(1 for q in ahead if q.get("kind") == "image")
+        wait_task = sum(1 for q in ahead if q.get("task") and q.get("kind") != "image")
+        wait_req = len(ahead) - wait_task - wait_img
 
         # v0.13.0: count the running request too. Strict serialisation
         # means running is 0 or 1.
@@ -250,56 +269,77 @@ class Filter:
                 text += " (garantierter Platz)"
             return text + " ..."
 
-        def group(run_here: bool, wait: int, noun_sg: str, noun_pl: str):
+        def group(
+            run_here: bool, wait: int, noun_sg: str, noun_pl: str, masc: bool = False
+        ):
+            # masc: "der Bildauftrag" needs -er endings in the singular
             parts = []
             if run_here:
-                parts.append("1 laufende")
+                parts.append("1 laufender" if masc else "1 laufende")
             if wait:
-                parts.append(f"{wait} wartende")
+                adj = "wartender" if (masc and wait == 1) else "wartende"
+                parts.append(f"{wait} {adj}")
             if not parts:
                 return None
             noun = noun_pl if (wait > 1) else noun_sg
             return " und ".join(parts) + " " + noun
 
-        g_req = group(running and not running_is_task, wait_req, "Anfrage", "Anfragen")
+        run_plain = running and not running_is_task and not running_is_img
+        g_req = group(run_plain, wait_req, "Anfrage", "Anfragen")
         g_task = group(
             running and running_is_task, wait_task, "Hilfsaufgabe", "Hilfsaufgaben"
         )
-        groups = [g for g in (g_req, g_task) if g]
+        g_img = group(
+            running and running_is_img,
+            wait_img,
+            "Bildauftrag",
+            "Bildaufträge",
+            masc=True,
+        )
+        groups = [g for g in (g_req, g_task, g_img) if g]
         if len(groups) > 1:
-            # v0.13.2: compact form once requests and helper tasks mix
+            # v0.13.2: compact form once the groups mix
             task_total = wait_task + (1 if running_is_task else 0)
+            img_total = wait_img + (1 if running_is_img else 0)
             bits = []
             if running:
                 bits.append("1 laufend")
-            if wait_req + wait_task:
-                bits.append(f"{wait_req + wait_task} wartend")
-            text = (
-                f"Warteschlange: {', '.join(bits)} "
-                f"(davon {task_total} Hilfsaufgabe"
-                f"{'n' if task_total != 1 else ''})"
-            )
+            waiting_total = wait_req + wait_task + wait_img
+            if waiting_total:
+                bits.append(f"{waiting_total} wartend")
+            davon = []
+            if task_total:
+                davon.append(
+                    f"{task_total} Hilfsaufgabe{'n' if task_total != 1 else ''}"
+                )
+            if img_total:
+                davon.append(
+                    f"{img_total} Bildauftr" + ("äge" if img_total != 1 else "ag")
+                )
+            text = f"Warteschlange: {', '.join(bits)}"
+            if davon:
+                text += f" (davon {', '.join(davon)})"
         else:
-            tail = "vor deiner Anfrage" if groups[-1] is g_task else "vor deiner"
+            tail = "vor deiner" if groups[-1] is g_req else "vor deiner Anfrage"
             text = f"Warteschlange: noch {groups[0]} {tail}"
 
-        # Suffixes for the running one: helper-task plain text
-        # (v0.11.0) and loading hint.
+        # Suffix for the running one — exactly ONE of loading hint and
+        # helper-task plain text. v0.14.0: while the model is loading,
+        # the loading hint wins; once loaded, the plain text takes over
+        # (the v0.13.2 cap swallowed loading phases entirely).
         if running:
             task = inflight.get("task")
             entry = running_models.get(inflight.get("model")) if inflight else None
             if entry is None and running_models:
                 entry = next(iter(running_models.values()))
             loading = bool(entry) and entry.get("state") == "loading"
-            if task:
-                # v0.13.2: suffix cap — plain text OR loading hint,
-                # never both
+            if loading:
+                text += " (Modell wird geladen)"
+            elif task:
                 label = TASK_LABELS.get(
                     task, f"erledigt gerade noch eine Hilfsaufgabe ({task})"
                 )
                 text += f" — OWUI {label}"
-            elif loading:
-                text += " (Modell wird geladen)"
         if guaranteed:
             text += " — garantierter Platz gesichert"
         return text + " ..."

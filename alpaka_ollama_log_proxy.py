@@ -1,11 +1,11 @@
-#!/usr/bin/env python3
+alpaka_ollama_log_proxy_v5_2#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
 title: Alpaka Ollama Log Proxy
 author: Wolfgang Weber (WolfgangW77 on github)
-version: 5.2
+version: 5.3
 license: MIT
-description: Ollama proxy with its own request queue: listens on 127.0.0.1:11435 and hands tracked requests (chat/generate) to Ollama (127.0.0.1:11436) ONE AT A TIME — the order is decided by this proxy. Exposes queue, phases and finish reasons via GET /proxy/status and logs every exchange.
+description: Ollama proxy with its own request queue: listens on 127.0.0.1:11435 and hands tracked requests (chat/generate) to Ollama (127.0.0.1:11436) ONE AT A TIME — the order is decided by this proxy. Since v5.3 it also arbitrates the GPU between Ollama and ComfyUI via a slot mechanism (acquire/heartbeat/release with lease) and offers admin clean-up endpoints (kill-tasks, unload). Exposes queue, phases and finish reasons via GET /proxy/status and logs every exchange.
 
 Written with AI assistance (Claude by Anthropic); reviewed and maintained by the author.
 
@@ -146,6 +146,32 @@ v5.2  New state "dispatched": between dispatch and the first streamed
       treat the unknown state like "responding" — nothing breaks.
       Event list: the first phase transition is now always visible
       (dispatched -> thinking/responding).
+v5.3  GPU slot mechanism (shared queue with the ComfyUI pipe) plus
+      admin clean-up, per the slot specification. (1) Slots: POST
+      /proxy/acquire is a blocking long-poll that queues as the
+      pseudo-model "comfyui" (label and tag carried along; normal
+      affinity/fairness/guarantee rules, no task special-casing) and
+      answers with a slot_id once the GPU is free. A granted slot
+      occupies the inflight position until POST /proxy/release or
+      lease expiry (LEASE_TTL seconds without POST /proxy/heartbeat;
+      watchdog thread). If COMFY_URL is configured, an expired lease
+      also fires POST /interrupt at ComfyUI so an orphaned image job
+      cannot run against the resuming queue. Tracked Ollama requests
+      carrying the smuggled marker x_owui_slot with the valid slot_id
+      (the pipe's translation step) bypass the queue and are forwarded
+      immediately; the marker is removed like tag/task, a stale marker
+      is ignored and the request queues normally. (2) Queue timeout
+      gone: QUEUE_MAX_WAIT and the 503 removed without replacement —
+      waiting is unbounded, liveness of waiters is the open connection
+      (socket peek since v5.1); compute caps live client-side.
+      (3) Admin endpoints: POST /proxy/kill-tasks closes the upstream
+      connections of running tracked requests (finish reason "killed";
+      stream:false requests may only notice once they finish computing
+      — documented limitation), POST /proxy/unload sends keep_alive 0
+      to all loaded models or to one picked by name fragment
+      (unknown/ambiguous -> error). Status: queue and inflight entries
+      carry kind "image" and the label for slots; recent_finished
+      knows the new reasons "killed" and "lease_expired".
 
 Stop with Ctrl+C. Python standard library only.
 _forward() remains the hook for further extensions.
@@ -156,14 +182,16 @@ import json
 import socket
 import threading
 import time
+import uuid
 from collections import deque
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import urlsplit
 
 LISTEN_HOST, LISTEN_PORT = "127.0.0.1", 11435
 UPSTREAM_HOST, UPSTREAM_PORT = "127.0.0.1", 11436  # v4.9: Ollama local only, port 11436
-PROXY_VERSION = "5.2"
+PROXY_VERSION = "5.3"
 LOG_DIR = Path(__file__).resolve().parent / "proxy-logs"
 SERVICE_LOG = Path(__file__).resolve().parent / "alpaka.log"   # v4.7
 
@@ -189,8 +217,15 @@ TASK_KEYWORDS = (               # v4.8: (keyword in task sentence, label)
 )
 FAIRNESS_MAX_STREAK = 5         # identical models in a row, then switch
 FAIRNESS_MAX_WAIT = 120         # seconds of waiting -> guaranteed
-QUEUE_MAX_WAIT = 900            # seconds until queue timeout (503)
 PS_CACHE_INTERVAL = 2.0         # seconds between /api/ps refreshes
+
+# v5.3: GPU slot mechanism (shared queue with the ComfyUI pipe)
+SLOT_MODEL = "comfyui"          # pseudo-model name of slot entries
+SLOT_FIELD = "x_owui_slot"      # smuggled marker: request belongs to the slot holder
+LEASE_TTL = 30                  # seconds without heartbeat -> slot expires
+SLOT_WATCH_INTERVAL = 2.0       # watchdog cycle for lease expiry
+COMFY_URL = ""                  # e.g. "http://127.0.0.1:8189"; if set, an expired
+                                # lease also fires POST /interrupt at ComfyUI
 
 _counter_lock = threading.Lock()
 _counter = 0
@@ -207,7 +242,13 @@ REASON_LABEL = {                # v4.6: plain-text labels for the event list
     "tool_calls": "tool call",
     "aborted": "client abort",
     "error": "error",
+    "killed": "killed by admin",        # v5.3
+    "lease_expired": "lease expired",   # v5.3
 }
+
+# Running upstream connections (v5.3: reachable by /proxy/kill-tasks)
+_kill_lock = threading.Lock()
+_running_upstreams: dict = {}   # qid -> {"conn", "model", "tag", "killed"}
 
 # /api/ps cache (v4.4)
 _ps_lock = threading.Lock()
@@ -219,6 +260,7 @@ _queue: list = []               # entries in arrival order
 _inflight = None                # entry currently being served
 _last_model = None              # model served last
 _streak = 0                     # how many identical models in a row
+_slot = None                    # v5.3: the granted GPU slot (or None)
 
 
 def next_id() -> int:
@@ -402,13 +444,15 @@ def classify_task(body_obj: dict):
     return "task"
 
 
-def make_entry(qid, model, tag, connection, continuation=False, task=None):
+def make_entry(qid, model, tag, connection, continuation=False, task=None,
+               slot=False, label=None):
     return {
         "qid": qid, "model": model, "tag": tag, "task": task,
         "arrived": time.time(),
         "event": threading.Event(), "cancelled": False,
         "guaranteed": False, "continuation": continuation,
         "connection": connection,
+        "slot": slot, "label": label,   # v5.3: GPU slot entries
     }
 
 
@@ -542,6 +586,84 @@ def release_inflight():
         _q_cond.notify_all()
 
 
+# ---------------- GPU slot (v5.3) ----------------
+
+def comfy_interrupt():
+    """Best-effort POST /interrupt at ComfyUI after a lease expiry, so an
+    orphaned image job does not compute against the resuming queue.
+    Only active if COMFY_URL is configured."""
+    if not COMFY_URL:
+        return
+    try:
+        u = urlsplit(COMFY_URL)
+        conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=5)
+        conn.request("POST", "/interrupt", body=b"",
+                     headers={"Content-Length": "0"})
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        log_event(SLOT_MODEL,
+                  f"lease expiry -> POST /interrupt at ComfyUI "
+                  f"(HTTP {resp.status})")
+    except Exception as exc:
+        log_event(SLOT_MODEL,
+                  f"lease expiry -> ComfyUI interrupt failed ({exc})")
+
+
+def slot_watchdog_loop():
+    """Background thread: expires the granted slot after LEASE_TTL seconds
+    without a heartbeat and frees the inflight position."""
+    global _slot, _inflight
+    while True:
+        time.sleep(SLOT_WATCH_INTERVAL)
+        with _q_cond:
+            if _slot is None or \
+                    time.time() - _slot["last_heartbeat"] <= LEASE_TTL:
+                continue
+            expired = _slot
+            _slot = None
+            if _inflight is not None and _inflight.get("slot"):
+                _inflight = None
+            _q_cond.notify_all()
+        log_event(SLOT_MODEL,
+                  f"#{expired['qid']} slot {expired['slot_id']} lease "
+                  f"expired ({LEASE_TTL} s without heartbeat) -> released")
+        record_finished(expired["qid"], expired["tag"], SLOT_MODEL,
+                        "lease_expired")
+        comfy_interrupt()
+
+
+# ---------------- Kill registry (v5.3) ----------------
+
+def _register_upstream(qid, conn, model, tag):
+    with _kill_lock:
+        _running_upstreams[qid] = {"conn": conn, "resp": None,
+                                   "model": model, "tag": tag,
+                                   "killed": False}
+
+
+def _attach_response(qid, resp):
+    """After getresponse() http.client may detach conn.sock (responses
+    without content length close the connection); the live socket then
+    hangs off the response object. Keep it reachable for kill-tasks."""
+    with _kill_lock:
+        info = _running_upstreams.get(qid)
+        if info is not None:
+            info["resp"] = resp
+
+
+def _unregister_upstream(qid):
+    """Remove and return the registry entry (carries the killed flag)."""
+    with _kill_lock:
+        return _running_upstreams.pop(qid, None)
+
+
+def _was_killed(qid) -> bool:
+    with _kill_lock:
+        info = _running_upstreams.get(qid)
+        return bool(info and info["killed"])
+
+
 def status_snapshot() -> dict:
     loaded = cached_loaded_models()   # v4.4: cache only, never synchronous
     with _state_lock:
@@ -564,6 +686,8 @@ def status_snapshot() -> dict:
                 "model": e["model"],
                 "tag": e["tag"],
                 "task": e.get("task"),
+                "kind": "image" if e.get("slot") else None,   # v5.3
+                "label": e.get("label"),                      # v5.3
                 "waited_seconds": round(now - e["arrived"], 1),
                 "guaranteed": e["guaranteed"],
                 "continuation": e.get("continuation", False),
@@ -577,6 +701,8 @@ def status_snapshot() -> dict:
                 "model": _inflight["model"],
                 "tag": _inflight["tag"],
                 "task": _inflight.get("task"),
+                "kind": "image" if _inflight.get("slot") else None,  # v5.3
+                "label": _inflight.get("label"),                     # v5.3
                 "since_seconds": round(
                     now - _inflight.get("dispatched", _inflight["arrived"]), 1
                 ),
@@ -672,10 +798,202 @@ class OllamaProxy(BaseHTTPRequestHandler):
         self.wfile.write(payload)
         self.close_connection = True
 
+    # ---------------- Slot endpoints (v5.3) ----------------
+
+    def _handle_acquire(self, obj: dict):
+        """Blocking long-poll: queues as pseudo-model SLOT_MODEL and
+        answers with a slot_id once the GPU is free. The open connection
+        is the waiter's liveness signal (socket peek)."""
+        global _slot
+        req_id = next_id()
+        label = str(obj.get("label") or "").strip()[:80] or None
+        tag = obj.get("tag")
+        entry = make_entry(req_id, SLOT_MODEL, tag, self.connection,
+                           slot=True, label=label)
+        with _q_cond:
+            _queue.append(entry)
+            _q_cond.notify_all()
+        log_event(SLOT_MODEL, f"#{req_id} slot requested"
+                              f"{' (label ' + label + ')' if label else ''}"
+                              f"{' (tag ' + str(tag) + ')' if tag else ''}")
+        entry["event"].wait()      # unbounded (v5.3) — liveness via peek
+        if entry["cancelled"]:
+            return                 # client left while waiting; already logged
+        slot_id = uuid.uuid4().hex[:12]
+        now = time.time()
+        with _q_cond:
+            _slot = {"slot_id": slot_id, "qid": req_id, "tag": tag,
+                     "label": label, "granted": now, "last_heartbeat": now}
+        log_event(SLOT_MODEL, f"#{req_id} slot {slot_id} granted"
+                              f"{' (label ' + label + ')' if label else ''}")
+        try:
+            self._send_json({"slot_id": slot_id, "lease_ttl": LEASE_TTL})
+        except (BrokenPipeError, ConnectionError, OSError):
+            # Holder vanished between grant and delivery -> roll back.
+            with _q_cond:
+                if _slot is not None and _slot["slot_id"] == slot_id:
+                    _slot = None
+                    release_needed = _inflight is entry
+                else:
+                    release_needed = False
+            if release_needed:
+                release_inflight()
+            log_event(SLOT_MODEL, f"#{req_id} slot {slot_id} holder left "
+                                  f"before delivery -> rolled back")
+            record_finished(req_id, tag, SLOT_MODEL, "aborted")
+
+    def _handle_heartbeat(self, obj: dict):
+        sid = str(obj.get("slot_id") or "")
+        with _q_cond:
+            ok = _slot is not None and _slot["slot_id"] == sid
+            if ok:
+                _slot["last_heartbeat"] = time.time()
+        if ok:
+            self._send_json({"ok": True})
+        else:
+            self._send_json({"ok": False, "reason": "unknown"})
+
+    def _handle_release(self, obj: dict):
+        global _slot
+        sid = str(obj.get("slot_id") or "")
+        released = None
+        with _q_cond:
+            if _slot is not None and _slot["slot_id"] == sid:
+                released = _slot
+                _slot = None
+                release_needed = (_inflight is not None
+                                  and _inflight.get("slot"))
+        if released is None:
+            self._send_json({"ok": True, "note": "unknown"})
+            return
+        if release_needed:
+            release_inflight()
+        log_event(SLOT_MODEL,
+                  f"#{released['qid']} slot {sid} released (held "
+                  f"{round(time.time() - released['granted'], 1)} s)")
+        record_finished(released["qid"], released["tag"], SLOT_MODEL, "done")
+        self._send_json({"ok": True})
+
+    # ---------------- Admin endpoints (v5.3) ----------------
+
+    def _handle_kill_tasks(self):
+        """Close the upstream connections of all running tracked requests.
+        Ollama cancels a streaming generation on disconnect; stream:false
+        requests may only notice once they finish computing. A granted
+        image slot is not touched."""
+        targets = []
+        with _kill_lock:
+            for qid, info in _running_upstreams.items():
+                info["killed"] = True
+                targets.append((qid, info["model"], info["tag"],
+                                info["conn"], info["resp"]))
+        killed = []
+        for qid, model, tag, conn, resp in targets:
+            sock = None
+            if resp is not None:
+                sock = getattr(getattr(resp, "fp", None), "raw", None)
+                sock = getattr(sock, "_sock", None)
+            if sock is None:
+                sock = conn.sock
+            try:
+                if sock is not None:
+                    sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                conn.close()
+            except Exception:
+                pass
+            log_event(model, f"#{qid} killed by admin "
+                             f"(upstream connection closed)")
+            killed.append({"qid": qid, "model": model, "tag": tag})
+        self._send_json({"ok": True, "killed": killed})
+
+    def _handle_unload(self, obj: dict):
+        """keep_alive 0 for all loaded models, or for one picked by name
+        fragment. Does NOT abort running work — the unload request queues
+        behind it inside Ollama (clean-up order: kill-tasks first)."""
+        frag = obj.get("model")
+        loaded = refresh_ps_cache()
+        if loaded is None:
+            self._send_json({"ok": False,
+                             "error": "Ollama unreachable (/api/ps failed)"},
+                            502)
+            return
+        names = sorted(loaded)
+        if frag:
+            frag_l = str(frag).lower()
+            matches = [n for n in names if frag_l in n.lower()]
+            if not matches:
+                self._send_json({"ok": False,
+                                 "error": f"no loaded model matches "
+                                          f"'{frag}'",
+                                 "loaded": names}, 404)
+                return
+            if len(matches) > 1:
+                self._send_json({"ok": False, "error": "ambiguous",
+                                 "matches": matches}, 400)
+                return
+            targets = matches
+        else:
+            targets = names
+        results = []
+        for name in targets:
+            try:
+                payload = json.dumps({"model": name,
+                                      "keep_alive": 0}).encode("utf-8")
+                conn = http.client.HTTPConnection(UPSTREAM_HOST,
+                                                  UPSTREAM_PORT, timeout=60)
+                conn.request("POST", "/api/generate", body=payload,
+                             headers={"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                resp.read()
+                conn.close()
+                ok = resp.status < 400
+                results.append({"model": name, "ok": ok,
+                                "status": resp.status})
+                log_event(name, "unloaded by admin (keep_alive 0)" if ok
+                          else f"unload failed (HTTP {resp.status})")
+            except Exception as exc:
+                results.append({"model": name, "ok": False,
+                                "error": str(exc)})
+                log_event(name, f"unload failed ({exc})")
+        refresh_ps_cache()
+        self._send_json({
+            "ok": all(r["ok"] for r in results) if results else True,
+            "unloaded": [r["model"] for r in results if r["ok"]],
+            "results": results,
+            "note": None if targets else "no models loaded",
+        })
+
     def _forward(self):
         if self.command == "GET" and self.path.rstrip("/") == "/proxy/status":
             self._send_json(status_snapshot())
             return
+        if self.command == "POST":                       # v5.3: slot + admin
+            route = self.path.rstrip("/")
+            if route in ("/proxy/acquire", "/proxy/heartbeat",
+                         "/proxy/release", "/proxy/kill-tasks",
+                         "/proxy/unload"):
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length) if length else b""
+                try:
+                    obj = json.loads(raw) if raw.strip() else {}
+                except Exception:
+                    obj = {}
+                if not isinstance(obj, dict):
+                    obj = {}
+                if route == "/proxy/acquire":
+                    self._handle_acquire(obj)
+                elif route == "/proxy/heartbeat":
+                    self._handle_heartbeat(obj)
+                elif route == "/proxy/release":
+                    self._handle_release(obj)
+                elif route == "/proxy/kill-tasks":
+                    self._handle_kill_tasks()
+                else:
+                    self._handle_unload(obj)
+                return
 
         req_id = next_id()
         length = int(self.headers.get("Content-Length") or 0)
@@ -685,6 +1003,8 @@ class OllamaProxy(BaseHTTPRequestHandler):
         model = None
         tag = None
         task = None
+        slot_marker = None            # v5.3: pass-through for the slot holder
+        bypass = False
         continuation = False
         tracked = self.command == "POST" and path_clean in TRACKED_PATHS
         if tracked:
@@ -701,6 +1021,9 @@ class OllamaProxy(BaseHTTPRequestHandler):
                 if TASK_FIELD in body_obj:
                     task = body_obj.pop(TASK_FIELD)
                     changed = True
+                if SLOT_FIELD in body_obj:                      # v5.3
+                    slot_marker = body_obj.pop(SLOT_FIELD)
+                    changed = True
                 opts = body_obj.get("options")
                 if isinstance(opts, dict) and TAG_FIELD in opts:
                     tag = tag or opts.pop(TAG_FIELD, None)
@@ -709,6 +1032,10 @@ class OllamaProxy(BaseHTTPRequestHandler):
                 if isinstance(opts, dict) and TASK_FIELD in opts:
                     task = task or opts.pop(TASK_FIELD, None)
                     opts.pop(TASK_FIELD, None)
+                    changed = True
+                if isinstance(opts, dict) and SLOT_FIELD in opts:  # v5.3
+                    slot_marker = slot_marker or opts.pop(SLOT_FIELD, None)
+                    opts.pop(SLOT_FIELD, None)
                     changed = True
                 task = str(task)[:40] if task else None
                 if task is None:
@@ -719,9 +1046,21 @@ class OllamaProxy(BaseHTTPRequestHandler):
                 model = None
         if not model:
             tracked = False
+        if tracked and slot_marker is not None:
+            # v5.3: a request of the current slot holder (translation step)
+            # bypasses the queue; a stale marker queues normally.
+            with _q_cond:
+                bypass = (_slot is not None
+                          and _slot["slot_id"] == str(slot_marker))
+            if bypass:
+                log_event(model, f"#{req_id} slot pass-through "
+                                 f"(slot {slot_marker})")
+            else:
+                log_event(model, f"#{req_id} stale slot marker ignored "
+                                 f"-> queued normally")
 
-        # ---- Enqueue and wait for dispatch ----
-        if tracked:
+        # ---- Enqueue and wait for dispatch (bypass: slot holder) ----
+        if tracked and not bypass:
             entry = make_entry(req_id, model, tag, self.connection,
                                continuation, task)
             with _q_cond:
@@ -731,19 +1070,7 @@ class OllamaProxy(BaseHTTPRequestHandler):
                              f"{' (continuation)' if continuation else ''}"
                              f"{' (tag ' + str(tag) + ')' if tag else ''}"
                              f"{' (task: ' + task + ')' if task else ''}")
-            got_turn = entry["event"].wait(timeout=QUEUE_MAX_WAIT)
-            if not got_turn:
-                with _q_cond:
-                    if entry in _queue:
-                        _queue.remove(entry)
-                        _q_cond.notify_all()
-                log_event(model, f"#{req_id} queue timeout "
-                                 f"({QUEUE_MAX_WAIT} s) -> 503")
-                record_finished(req_id, tag, model, "error")
-                self._send_json(
-                    {"error": "Queue timeout in the Ollama proxy"}, 503
-                )
-                return
+            entry["event"].wait()   # v5.3: unbounded — liveness via peek
             if entry["cancelled"]:
                 return  # client is gone; nothing left to do
 
@@ -778,16 +1105,28 @@ class OllamaProxy(BaseHTTPRequestHandler):
         reason = "done"          # v4.6: finish reason
         try:
             conn = http.client.HTTPConnection(UPSTREAM_HOST, UPSTREAM_PORT, timeout=600)
+            if tracked:
+                _register_upstream(req_id, conn, model, tag)   # v5.3
             try:
                 conn.request(self.command, self.path, body=body, headers=fwd_headers)
                 resp = conn.getresponse()
+                if tracked:
+                    _attach_response(req_id, resp)             # v5.3
             except Exception as exc:
-                reason = "error"
-                self.send_error(502, "Upstream unreachable")
+                if tracked and _was_killed(req_id):            # v5.3
+                    reason = "killed"
+                    self.send_error(502, "Killed by proxy admin")
+                    err_text = f"Killed by admin while waiting for Ollama: {exc}"
+                else:
+                    reason = "error"
+                    self.send_error(502, "Upstream unreachable")
+                    err_text = f"Ollama unreachable: {exc}"
+                if tracked:
+                    _unregister_upstream(req_id)
                 if log_file:
                     log_file.write_text(
                         f"=== REQUEST {self.command} {self.path} ===\n{pretty(body)}\n\n"
-                        f"=== ERROR ===\nOllama unreachable: {exc}\n",
+                        f"=== ERROR ===\n{err_text}\n",
                         encoding="utf-8",
                     )
                 print(f"[{req_id:04d}] {self.command} {self.path} -> ERROR: {exc}")
@@ -805,7 +1144,10 @@ class OllamaProxy(BaseHTTPRequestHandler):
             first = True
             try:
                 while True:
-                    chunk = resp.read1(65536)
+                    try:
+                        chunk = resp.read1(65536)
+                    except Exception:
+                        break   # v5.3: upstream closed underneath us (kill)
                     if not chunk:
                         break
                     if first and tracked:
@@ -826,6 +1168,12 @@ class OllamaProxy(BaseHTTPRequestHandler):
                         break
             finally:
                 conn.close()
+                killed_info = _unregister_upstream(req_id) if tracked else None
+
+            if killed_info and killed_info.get("killed") and not client_abort:
+                reason = "killed"                              # v5.3
+                note += ("\n=== NOTE ===\n"
+                         "Killed by proxy admin (kill-tasks).\n")
 
             if sniffer is not None:
                 sniffer.finish()
@@ -833,7 +1181,8 @@ class OllamaProxy(BaseHTTPRequestHandler):
                     reason = "tool_calls"
 
             # Truncation check BEFORE the request is checked out (event order)
-            if sniffer is not None and not client_abort and received:
+            if sniffer is not None and not client_abort \
+                    and reason != "killed" and received:
                 if sniffer.done_seen:
                     if sniffer.done_reason and sniffer.done_reason != "stop":
                         trunc_reason = f"done_reason: {sniffer.done_reason}"
@@ -848,7 +1197,8 @@ class OllamaProxy(BaseHTTPRequestHandler):
                 track_end(model, req_id, reason)
                 record_finished(req_id, tag, model, reason,
                                 truncated=bool(trunc_reason))
-                release_inflight()
+                if not bypass:               # v5.3: the slot owns inflight
+                    release_inflight()
 
         if log_file:
             raw = b"".join(received).decode("utf-8", errors="replace")
@@ -873,6 +1223,7 @@ def main():
         LOG_DIR.mkdir(exist_ok=True)
     threading.Thread(target=dispatcher_loop, daemon=True).start()
     threading.Thread(target=ps_cache_loop, daemon=True).start()
+    threading.Thread(target=slot_watchdog_loop, daemon=True).start()  # v5.3
     try:
         server = ThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), OllamaProxy)
     except OSError as exc:
@@ -885,14 +1236,19 @@ def main():
                 f"http://{UPSTREAM_HOST}:{UPSTREAM_PORT}, logging "
                 f"{'on (' + str(LOG_DIR) + ')' if LOG_REQUESTS else 'off'}")
     print(f"Alpaka Ollama Log Proxy v{PROXY_VERSION} (queue + continuation "
-          f"priority + ps cache + finish reasons + task detection) "
-          f"running: http://{LISTEN_HOST}:{LISTEN_PORT} -> "
+          f"priority + ps cache + finish reasons + task detection + GPU "
+          f"slots) running: http://{LISTEN_HOST}:{LISTEN_PORT} -> "
           f"http://{UPSTREAM_HOST}:{UPSTREAM_PORT}")
     print(f"Status: http://{LISTEN_HOST}:{LISTEN_PORT}/proxy/status "
           f"(reads the cache only, refreshed every {PS_CACHE_INTERVAL} s)")
     print(f"Strategy: continuations first, then guarantees, then "
           f"affinity (cap {FAIRNESS_MAX_STREAK} identical / "
           f"{FAIRNESS_MAX_WAIT} s)")
+    print(f"GPU slots: /proxy/acquire | heartbeat | release, lease "
+          f"{LEASE_TTL} s, on expiry "
+          f"{'POST /interrupt at ' + COMFY_URL if COMFY_URL else 'release only (COMFY_URL not set)'}")
+    print(f"Admin: /proxy/kill-tasks (abort running tracked requests), "
+          f"/proxy/unload (keep_alive 0)")
     print(f"Logging: {'on (' + str(LOG_DIR) + ')' if LOG_REQUESTS else 'off'}")
     print(f"Service log: {SERVICE_LOG}")
     print("Stop with Ctrl+C.")
