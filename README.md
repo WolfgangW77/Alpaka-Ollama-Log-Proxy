@@ -29,6 +29,7 @@ Everything the proxy does is *observation*: requests are forwarded unchanged (ap
 |---|---|
 | `alpaka_ollama_log_proxy.py` | The proxy. Python 3, standard library only. |
 | `ollama-status.py` | Open WebUI filter function ("Ollama Status"). Needs `aiohttp` (already present in Open WebUI). |
+| `.env.example` | Template for the local settings file `.env` (ports, ComfyUI instances, logging …), see [Local settings](#local-settings-env). |
 | `alpaka.ico` | Project icon (multi-size Windows icon), e.g. for shortcuts or a launcher. |
 | `assets/alpaka.png` | Icon master (1024 px PNG); source of the `.ico`, used in this README. |
 
@@ -73,7 +74,7 @@ Side note: the `ollama` command-line tool reads the same variable and will talk 
 python alpaka_ollama_log_proxy.py
 ```
 
-It listens on `127.0.0.1:11435`, forwards to `127.0.0.1:11436`, writes one log file per request into `proxy-logs/` next to the script, and keeps a service log `alpaka.log` (start-ups, shutdowns, start failures). Stop with Ctrl+C. All settings are constants at the top of the file.
+It listens on `127.0.0.1:11435`, forwards to `127.0.0.1:11436`, writes one log file per request into `proxy-logs/` next to the script, and keeps a service log `alpaka.log` (start-ups, shutdowns, start failures). Stop with Ctrl+C. Everything that differs on your machine goes into a `.env` file next to the script, see [Local settings](#local-settings-env).
 
 ### 3. Point Open WebUI at the proxy and install the filter
 
@@ -84,6 +85,39 @@ It listens on `127.0.0.1:11435`, forwards to `127.0.0.1:11436`, writes one log f
 ### 4. Point other clients at the proxy
 
 Continue.dev, Claude Code (`ollama launch claude`), scripts — anything that spoke to `http://localhost:11434` now speaks to `http://localhost:11435`. No other change needed; the proxy passes `/api/tags`, `/api/ps`, `/api/pull`, embeddings and everything else straight through.
+
+## Local settings (`.env`)
+
+The constants at the top of `alpaka_ollama_log_proxy.py` are the built-in defaults. Do not edit them for your own machine: put local values into a file named `.env` next to the script. `.env` is listed in `.gitignore`, so the script stays identical to the repository and your setup never ends up in a commit.
+
+Copy `.env.example` to `.env`, remove the `#` in front of the lines you need and adjust the values:
+
+```
+ALPAKA_COMFY_1_NAME=GPU 0
+ALPAKA_COMFY_1_URL=http://127.0.0.1:8188
+ALPAKA_COMFY_1_CLIENT_URL=http://host.docker.internal:8188
+ALPAKA_CLEAN_HANDOVER=on
+```
+
+- One `KEY=VALUE` per line. A line starting with `#` is a comment (no comments behind a value). Quotes around a value are optional, backslashes are taken literally.
+- The file is read once at start-up: restart the proxy after a change. The first lines of the start-up output (and the `START` line in `alpaka.log`) name what was applied.
+- Precedence: environment variable > `.env` > built-in default.
+- Invalid or unknown lines are reported at start-up (console and `alpaka.log`) and ignored; the default stays in force.
+- UTF-8 (with or without BOM) and UTF-16 are both read, so a file written by Windows PowerShell works too.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `ALPAKA_LISTEN_HOST`, `ALPAKA_LISTEN_PORT` | `127.0.0.1`, `11435` | Where the proxy listens |
+| `ALPAKA_UPSTREAM_HOST`, `ALPAKA_UPSTREAM_PORT` | `127.0.0.1`, `11436` | Where Ollama listens |
+| `ALPAKA_COMFY_<n>_NAME`, `ALPAKA_COMFY_<n>_URL`, `ALPAKA_COMFY_<n>_CLIENT_URL` | none | ComfyUI instances for the GPU slots, numbered in order of preference (`<n>` = 1, 2, …; the first free one gets the next image job). `URL` is the address as seen from the proxy, `CLIENT_URL` the address as seen from the client that renders, e.g. a pipe inside the Open WebUI container (default: `URL`). Without any instance the proxy offers one anonymous image slot. |
+| `ALPAKA_COMFY_URL` | empty | Legacy: a single unnamed instance, used only if no numbered instance is set |
+| `ALPAKA_COMFY_CHECK_TIMEOUT`, `ALPAKA_COMFY_RECHECK` | `3`, `5` | Seconds for one reachability probe, and how long an "offline" verdict is trusted while an image request waits |
+| `ALPAKA_CLEAN_HANDOVER` | `off` | First-start default of the clean handover: `off`, `on` or `custom`. The mode is switchable at runtime (`GET`/`POST /proxy/handover`) and then persists in `alpaka_settings.json`, which takes precedence |
+| `ALPAKA_CLEAN_HANDOVER_FREE_COMFY`, `ALPAKA_CLEAN_HANDOVER_UNLOAD_OLLAMA` | `true`, `true` | The two directions in `custom` mode |
+| `ALPAKA_LOG_REQUESTS` | `true` | Per-request logs on or off |
+| `ALPAKA_LOG_DIR`, `ALPAKA_SERVICE_LOG` | `proxy-logs`, `alpaka.log` | Where the logs go; relative paths count from the script's folder |
+| `ALPAKA_FAIRNESS_MAX_STREAK`, `ALPAKA_FAIRNESS_MAX_WAIT` | `5`, `120` | Fairness cap (identical models in a row) and wait-time guarantee (seconds), see [Scheduling strategy](#scheduling-strategy) |
+| `ALPAKA_LEASE_TTL` | `30` | Seconds without heartbeat until an image slot expires |
 
 ## The status endpoint
 
@@ -120,7 +154,7 @@ Open WebUI helper tasks (title, tags, follow-up questions …) are detected from
 
 ## Logs and privacy
 
-`proxy-logs/` contains **every prompt and every response in full** — including other people's chats if the machine is shared. Treat that directory like a database dump: it is in `.gitignore`, keep it out of backups you share, and prune it. Set `LOG_REQUESTS = False` in the proxy if you do not want request logs at all (the status endpoint and event list keep working).
+`proxy-logs/` contains **every prompt and every response in full** — including other people's chats if the machine is shared. Treat that directory like a database dump: it is in `.gitignore`, keep it out of backups you share, and prune it. The same goes for a log folder you configure yourself with `ALPAKA_LOG_DIR`: only the default location is ignored by Git. Set `ALPAKA_LOG_REQUESTS=false` in `.env` if you do not want request logs at all (the status endpoint and event list keep working).
 
 ## Known limitations
 

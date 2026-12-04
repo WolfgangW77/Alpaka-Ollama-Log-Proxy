@@ -1,3 +1,9 @@
+# Local settings (ports, ComfyUI instances, ...) — template: .env.example
+.env
+
+# Runtime state written by the proxy (clean handover mode)
+alpaka_settings.json
+
 # Per-request logs: contain full prompts and responses — never commit
 proxy-logs/
 

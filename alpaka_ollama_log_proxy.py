@@ -3,9 +3,9 @@
 """
 title: Alpaka Ollama Log Proxy
 author: Wolfgang Weber (WolfgangW77 on github)
-version: 5.4
+version: 5.5
 license: MIT
-description: Ollama proxy with its own request queue: listens on 127.0.0.1:11435 and hands tracked requests (chat/generate) to Ollama (127.0.0.1:11436) ONE AT A TIME — the order is decided by this proxy. Since v5.3 it also arbitrates the GPU between Ollama and ComfyUI via a slot mechanism (acquire/heartbeat/release with lease) and offers admin clean-up endpoints (kill-tasks, unload). Exposes queue, phases and finish reasons via GET /proxy/status and logs every exchange.
+description: Ollama proxy with its own request queue: listens on 127.0.0.1:11435 and hands tracked requests (chat/generate) to Ollama (127.0.0.1:11436) ONE AT A TIME — the order is decided by this proxy. Since v5.3 it also arbitrates the GPU between Ollama and ComfyUI via a slot mechanism (acquire/heartbeat/release with lease) and offers admin clean-up endpoints (kill-tasks, unload); since v5.5 it knows several ComfyUI instances (one image slot per instance, images in parallel, chats still exclusive). Exposes queue, phases and finish reasons via GET /proxy/status and logs every exchange. Local settings (ports, ComfyUI instances, ...) come from a .env file next to the script (v5.5).
 
 Written with AI assistance (Claude by Anthropic); reviewed and maintained by the author.
 
@@ -172,6 +172,64 @@ v5.3  GPU slot mechanism (shared queue with the ComfyUI pipe) plus
       (unknown/ambiguous -> error). Status: queue and inflight entries
       carry kind "image" and the label for slots; recent_finished
       knows the new reasons "killed" and "lease_expired".
+v5.4  Clean handover: free the OTHER side's VRAM right before it is
+      needed, never between jobs of the same kind — ComfyUI /free
+      before a chat request that follows image work, Ollama unload
+      before an image slot is granted. Main switch CLEAN_HANDOVER
+      ("off" / "on" / "custom" with two per-direction sub-switches),
+      switchable at runtime via GET/POST /proxy/handover and persisted
+      in alpaka_settings.json.
+v5.5  Several ComfyUI instances (one per GPU), image jobs in parallel.
+      (1) COMFY_INSTANCES lists the instances in order of preference
+      (name, url as seen from the proxy, client_url as seen from the
+      client, e.g. the pipe inside a container); it is filled from the
+      local settings file, see (9). COMFY_URL stays valid as the
+      single-instance fallback. (2) One image slot per instance
+      instead of exactly one. The GPU is either in chat mode
+      (ONE Ollama request, as before) or in image mode (up to one slot
+      per instance) — never both, because the chat models may span all
+      cards. The ordering strategy is unchanged and decides who is
+      next: an image request that is next starts at once if an
+      instance is free, also next to a running image job; a chat
+      request that is next waits until all image slots are released
+      and is HELD, i.e. no later image request overtakes it by
+      affinity (helper tasks are not held — they never force a
+      switch, as since v5.1). (3) Assignment: the first free instance
+      in list order; the answer of /proxy/acquire additionally carries
+      "instance" and "comfy_url" (the client_url). Clients opt in with
+      "multi": true in the acquire body; without it (older pipes) a
+      request always gets the first instance and nothing changes.
+      (4) Reachability on demand only, no polling: an instance is
+      probed (GET /system_stats) at the moment it is about to be
+      assigned, re-probed in the dispatcher's 5 s cycle while an image
+      request waits, and on request via GET /proxy/comfy. If no
+      instance answers, the acquire is refused at once with HTTP 503
+      instead of waiting. (5) Clean handover per instance: before a
+      chat request, /free goes to EVERY instance that has worked since
+      its last /free (in parallel); Ollama is unloaded only when an
+      image phase begins, not again for the second parallel slot.
+      (6) A lease expiry interrupts only the instance of that slot.
+      (7) Slot pass-through requests (the pipes' translation step) are
+      serialised among each other — still exactly one generation at a
+      time at Ollama. (8) Status: "comfy" lists the instances (name,
+      online as last known with its age, busy, held by), "slots" lists
+      all running image slots; "inflight" stays (the chat request, or
+      the oldest image slot) so older filters and pipes keep working.
+      (9) Local settings file: everything machine-specific can live in
+      a file named ".env" next to the script (KEY=VALUE lines,
+      template: .env.example) instead of being edited into this file,
+      so the script stays identical to the repository; .env is in
+      .gitignore. Read once at start-up; precedence: environment
+      variable > .env > the constants at the top of this file. Every
+      key is the constant's name with the prefix ALPAKA_
+      (ALPAKA_LISTEN_PORT, ALPAKA_UPSTREAM_PORT, ALPAKA_LOG_REQUESTS,
+      ALPAKA_CLEAN_HANDOVER, ...); the ComfyUI instances are numbered
+      in order of preference (ALPAKA_COMFY_1_NAME / _URL /
+      _CLIENT_URL, ALPAKA_COMFY_2_...). Invalid or unknown entries are
+      reported at start-up (console and alpaka.log) and ignored, the
+      default stays in force. The built-in COMFY_INSTANCES list is
+      empty: no ComfyUI instance unless one is configured. .gitignore
+      additionally covers alpaka_settings.json (runtime state).
 
 Stop with Ctrl+C. Python standard library only.
 _forward() remains the hook for further extensions.
@@ -179,6 +237,9 @@ _forward() remains the hook for further extensions.
 
 import http.client
 import json
+import math
+import os
+import re
 import socket
 import threading
 import time
@@ -189,9 +250,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
+# The constants below are the built-in DEFAULTS. v5.5: do not edit them
+# for your own machine — put local values into the file ".env" next to
+# this script (see LOCAL_SETTINGS further down and .env.example).
 LISTEN_HOST, LISTEN_PORT = "127.0.0.1", 11435
 UPSTREAM_HOST, UPSTREAM_PORT = "127.0.0.1", 11436  # v4.9: Ollama local only, port 11436
-PROXY_VERSION = "5.4"
+PROXY_VERSION = "5.5"
 LOG_DIR = Path(__file__).resolve().parent / "proxy-logs"
 SERVICE_LOG = Path(__file__).resolve().parent / "alpaka.log"   # v4.7
 
@@ -224,8 +288,27 @@ SLOT_MODEL = "comfyui"          # pseudo-model name of slot entries
 SLOT_FIELD = "x_owui_slot"      # smuggled marker: request belongs to the slot holder
 LEASE_TTL = 30                  # seconds without heartbeat -> slot expires
 SLOT_WATCH_INTERVAL = 2.0       # watchdog cycle for lease expiry
-COMFY_URL = ""                  # e.g. "http://127.0.0.1:8189"; if set, an expired
-                                # lease also fires POST /interrupt at ComfyUI
+
+# v5.5: ComfyUI instances in order of preference — the first free one
+# gets the next image job, so put the fastest card first.
+#   name        short label for status, events and clients
+#   url         address as seen from THIS proxy (probe, /free, /interrupt)
+#   client_url  address as seen from the client that renders (the pipe
+#               inside the Open WebUI container); returned by
+#               /proxy/acquire. Defaults to url.
+# Empty by default — list your instances in .env
+# (ALPAKA_COMFY_1_NAME / _URL / _CLIENT_URL, ALPAKA_COMFY_2_...). As a
+# constant an entry would look like this:
+#   {"name": "GPU 0", "url": "http://127.0.0.1:8188",
+#    "client_url": "http://host.docker.internal:8188"},
+# An empty list falls back to the single COMFY_URL below.
+COMFY_INSTANCES = []
+COMFY_URL = ""                  # legacy, single instance: used only while
+                                # COMFY_INSTANCES is empty, e.g.
+                                # "http://127.0.0.1:8189"
+COMFY_CHECK_TIMEOUT = 3.0       # seconds for one reachability probe
+COMFY_RECHECK = 5.0             # an "offline" verdict is trusted this long
+                                # while an image request is waiting
 
 # v5.4: clean handover — free the OTHER side's VRAM right before it is
 # needed, never between jobs of the same kind. Main switch with a
@@ -236,9 +319,226 @@ COMFY_URL = ""                  # e.g. "http://127.0.0.1:8189"; if set, an expir
 CLEAN_HANDOVER = "off"          # "off" | "on" (both directions) | "custom"
 CLEAN_HANDOVER_FREE_COMFY = True    # custom: ComfyUI /free before a chat
                                     # request that follows image work
-                                    # (needs COMFY_URL)
+                                    # (needs a configured instance)
 CLEAN_HANDOVER_UNLOAD_OLLAMA = True # custom: unload Ollama models before
                                     # an image slot is granted
+
+# v5.5: local settings. Everything machine-specific belongs into a file
+# named ".env" next to this script instead of into the constants above:
+# the script then stays identical to the repository, and .env is in
+# .gitignore (template: .env.example). One KEY=VALUE per line, a line
+# starting with "#" is a comment, quotes around a value are optional.
+# Read once at start-up. Precedence: environment variable > .env >
+# constant. Every key is the constant's name with the prefix ALPAKA_,
+# e.g. ALPAKA_LISTEN_PORT=11435. ComfyUI instances are numbered in
+# order of preference:
+#   ALPAKA_COMFY_1_NAME, ALPAKA_COMFY_1_URL, ALPAKA_COMFY_1_CLIENT_URL,
+#   ALPAKA_COMFY_2_NAME, ...
+ENV_FILE = Path(__file__).resolve().with_name(".env")
+ENV_PREFIX = "ALPAKA_"
+LOCAL_SETTINGS = {              # constant -> kind of value
+    "LISTEN_HOST": "text",
+    "LISTEN_PORT": "port",
+    "UPSTREAM_HOST": "text",
+    "UPSTREAM_PORT": "port",
+    "LOG_REQUESTS": "bool",
+    "LOG_DIR": "path",          # relative paths count from this folder
+    "SERVICE_LOG": "path",
+    "FAIRNESS_MAX_STREAK": "count",
+    "FAIRNESS_MAX_WAIT": "count",
+    "LEASE_TTL": "count",
+    "COMFY_URL": "url",
+    "COMFY_CHECK_TIMEOUT": "seconds",
+    "COMFY_RECHECK": "seconds",
+    "CLEAN_HANDOVER": "mode",
+    "CLEAN_HANDOVER_FREE_COMFY": "bool",
+    "CLEAN_HANDOVER_UNLOAD_OLLAMA": "bool",
+}
+_COMFY_KEY = re.compile(r"^COMFY_(\d+)_(NAME|URL|CLIENT_URL)$")
+
+
+def _read_env_file(path: Path):
+    """v5.5: parse KEY=VALUE lines. Returns (values, warnings); values
+    is None if there is no usable file. Accepts a BOM and UTF-16, which
+    Windows PowerShell 5 writes with ">" and Out-File."""
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return None, []
+    except Exception as exc:
+        return None, [f"{path.name} could not be read ({exc})"]
+    try:
+        if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+            text = raw.decode("utf-16")
+        else:
+            text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        return None, [f"{path.name} is neither UTF-8 nor UTF-16 ({exc})"]
+    values, warnings = {}, []
+    for no, line in enumerate(text.splitlines(), start=1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, sep, value = line.partition("=")
+        key, value = key.strip(), value.strip()
+        if not sep or not key or " " in key:
+            warnings.append(f"{path.name} line {no} ignored "
+                            f"(expected KEY=VALUE)")
+            continue
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        values[key] = value
+    return values, warnings
+
+
+def _convert_setting(kind: str, value: str):
+    """v5.5: text from .env or the environment -> value of the
+    constant. Raises ValueError with a short hint."""
+    v = value.strip()
+    if kind == "text":
+        if not v:
+            raise ValueError("must not be empty")
+        return v
+    if kind == "url":               # may be empty (= not set)
+        if v and not v.lower().startswith("http://"):
+            raise ValueError("expected http://host:port")
+        return v.rstrip("/")
+    if kind in ("port", "count"):
+        try:
+            n = int(v)
+        except ValueError:
+            raise ValueError("expected a whole number") from None
+        if kind == "port" and not 1 <= n <= 65535:
+            raise ValueError("expected a port between 1 and 65535")
+        if n < 1:
+            raise ValueError("must be at least 1")
+        return n
+    if kind == "seconds":
+        try:
+            f = float(v.replace(",", "."))
+        except ValueError:
+            raise ValueError("expected a number of seconds") from None
+        if not math.isfinite(f) or f <= 0:
+            raise ValueError("must be greater than 0")
+        return f
+    if kind == "bool":
+        if v.lower() in ("1", "true", "yes", "on"):
+            return True
+        if v.lower() in ("0", "false", "no", "off"):
+            return False
+        raise ValueError("expected true or false")
+    if kind == "mode":
+        if v.lower() not in ("off", "on", "custom"):
+            raise ValueError("expected off, on or custom")
+        return v.lower()
+    if kind == "path":
+        if not v:
+            raise ValueError("must not be empty")
+        path = Path(v).expanduser()
+        return path if path.is_absolute() else ENV_FILE.parent / path
+    raise ValueError(f"unknown kind {kind!r}")
+
+
+def apply_local_settings() -> dict:
+    """v5.5: overwrite the constants above from .env and from the
+    environment (the environment wins). Runs once, right here at
+    import, before anything uses the constants. Returns a report for
+    the start-up output; never raises."""
+    global COMFY_INSTANCES
+    report = {"file": "missing", "applied": [], "instances": None,
+              "warnings": []}
+    merged = {}                     # key without prefix -> (text, source)
+    file_values, warnings = _read_env_file(ENV_FILE)
+    report["warnings"] += warnings
+    if file_values is not None:
+        report["file"] = "loaded"
+    elif warnings:
+        report["file"] = "unreadable"
+    for key, value in (file_values or {}).items():
+        if not key.upper().startswith(ENV_PREFIX):
+            report["warnings"].append(
+                f"{ENV_FILE.name}: {key} ignored (settings start with "
+                f"{ENV_PREFIX})")
+            continue
+        merged[key.upper()[len(ENV_PREFIX):]] = (value, ENV_FILE.name)
+    for key, value in os.environ.items():
+        if key.upper().startswith(ENV_PREFIX):
+            merged[key.upper()[len(ENV_PREFIX):]] = (value, "environment")
+
+    numbered = {}                   # number -> {"name"|"url"|"client_url"}
+    for name in sorted(merged):
+        value, source = merged[name]
+        match = _COMFY_KEY.match(name)
+        if match:
+            numbered.setdefault(int(match.group(1)), {})[
+                match.group(2).lower()] = value.strip()
+            continue
+        kind = LOCAL_SETTINGS.get(name)
+        if kind is None:
+            report["warnings"].append(
+                f"{ENV_PREFIX}{name} ({source}) is not a known setting "
+                f"-> ignored")
+            continue
+        try:
+            globals()[name] = _convert_setting(kind, value)
+        except ValueError as exc:
+            report["warnings"].append(
+                f"{ENV_PREFIX}{name}={value!r} ({source}): {exc} -> "
+                f"the default {str(globals()[name])!r} stays")
+            continue
+        report["applied"].append(ENV_PREFIX + name)
+
+    records = []
+    for number in sorted(numbered):
+        raw = numbered[number]
+        key = f"{ENV_PREFIX}COMFY_{number}"
+        url = raw.get("url", "").rstrip("/")
+        if not url:
+            report["warnings"].append(
+                f"{key}_URL is missing -> instance {number} ignored")
+            continue
+        if not url.lower().startswith("http://"):
+            report["warnings"].append(
+                f"{key}_URL={url!r}: expected http://host:port -> "
+                f"instance {number} ignored")
+            continue
+        record = {"url": url}
+        if raw.get("name"):
+            record["name"] = raw["name"]
+        client = raw.get("client_url", "").rstrip("/")
+        if client and not client.lower().startswith(("http://", "https://")):
+            report["warnings"].append(
+                f"{key}_CLIENT_URL={client!r}: expected "
+                f"http://host:port -> the instance's own URL is used")
+            client = ""
+        if client:
+            record["client_url"] = client
+        records.append(record)
+    if records:
+        COMFY_INSTANCES = records
+        report["instances"] = len(records)
+    return report
+
+
+def local_settings_summary() -> str:
+    """v5.5: one line for the start-up output and the service log."""
+    rep = _local_settings
+    parts = list(rep["applied"])
+    if rep["instances"]:
+        parts.append(f"{rep['instances']} ComfyUI instance"
+                     f"{'s' if rep['instances'] != 1 else ''}")
+    if rep["file"] == "loaded":
+        origin = f"{ENV_FILE.name} found"
+    elif rep["file"] == "unreadable":
+        origin = f"{ENV_FILE.name} NOT readable"
+    else:
+        origin = f"no {ENV_FILE.name} next to the script"
+    if not parts:
+        return f"{origin} -> built-in defaults"
+    return f"{origin}, applied: {', '.join(parts)}"
+
+
+_local_settings = apply_local_settings()
 
 _counter_lock = threading.Lock()
 _counter = 0
@@ -270,11 +570,17 @@ _ps_cache = {"models": None, "updated": 0.0}
 # Queue (everything under _q_cond)
 _q_cond = threading.Condition()
 _queue: list = []               # entries in arrival order
-_inflight = None                # entry currently being served
+_inflight = None                # chat entry currently being served
 _last_model = None              # model served last
 _streak = 0                     # how many identical models in a row
-_slot = None                    # v5.3: the granted GPU slot (or None)
-_comfy_dirty = False            # v5.4: image work happened since last /free
+_slots: dict = {}               # v5.5: slot_id -> image slot (granting/granted)
+_comfy: list = []               # v5.5: instance records, see init_comfy_instances()
+
+# v5.5: serialises (a) the Ollama unload at the start of an image phase
+# against the grants of further slots and (b) the slot pass-through
+# requests among each other
+_phase_lock = threading.Lock()
+_bypass_lock = threading.Lock()
 
 # v5.4: runtime state of the clean handover (initialised from the
 # constants, overridden by alpaka_settings.json, changed via
@@ -466,7 +772,7 @@ def classify_task(body_obj: dict):
 
 
 def make_entry(qid, model, tag, connection, continuation=False, task=None,
-               slot=False, label=None):
+               slot=False, label=None, multi=False):
     return {
         "qid": qid, "model": model, "tag": tag, "task": task,
         "arrived": time.time(),
@@ -474,6 +780,12 @@ def make_entry(qid, model, tag, connection, continuation=False, task=None,
         "guaranteed": False, "continuation": continuation,
         "connection": connection,
         "slot": slot, "label": label,   # v5.3: GPU slot entries
+        "multi": multi,                 # v5.5: client handles several instances
+        "hold": False,                  # v5.5: chat request that is next while
+                                        # image slots drain (internal, like
+                                        # guaranteed but never displayed)
+        "rejected": None,               # v5.5: refusal reason of a slot request
+        "slot_rec": None,               # v5.5: the slot record once dispatched
     }
 
 
@@ -518,7 +830,8 @@ def _select_locked():
     if cont:
         return min(cont, key=lambda e: e["arrived"])
 
-    guaranteed = [e for e in _queue if e["guaranteed"]]
+    # v5.5: a held chat request ranks like a guaranteed one
+    guaranteed = [e for e in _queue if e["guaranteed"] or e.get("hold")]
     if guaranteed:
         return min(guaranteed, key=lambda e: e["arrived"])
 
@@ -546,7 +859,8 @@ def _predict_order_locked():
     order = []
     while sim_queue:
         cont = [e for e in sim_queue if e.get("continuation")]
-        guaranteed = [e for e in sim_queue if e["guaranteed"]]
+        guaranteed = [e for e in sim_queue
+                      if e["guaranteed"] or e.get("hold")]
         if cont:
             pick = min(cont, key=lambda e: e["arrived"])
         elif guaranteed:
@@ -568,35 +882,164 @@ def _predict_order_locked():
     return order
 
 
+def _candidate_locked(entry, now):
+    """v5.5: which instance could serve this slot request right now?
+    Returns (index, verdict): "grant" (take it, no probe), "verify"
+    (probe it first), "wait" (all usable instances are busy) or
+    "none" (no instance answered -> refuse). Runs under _q_cond.
+
+    Older clients (no "multi") always get the first instance and are
+    never probed — exactly the v5.4 behaviour. The same holds when no
+    instance is configured at all (one anonymous slot)."""
+    first = _comfy[0]
+    if first.get("virtual") or not entry.get("multi"):
+        return (0, "grant") if first["slot"] is None else (None, "wait")
+    any_busy = False
+    for idx, inst in enumerate(_comfy):
+        if inst["slot"] is not None:
+            any_busy = True
+            continue
+        if inst["online"] is False \
+                and inst["checked"] >= entry["arrived"] \
+                and now - inst["checked"] < COMFY_RECHECK:
+            continue            # probed for this request, still fresh
+        return idx, "verify"
+    return None, ("wait" if any_busy else "none")
+
+
+def _next_action_locked():
+    """v5.5: what can the dispatcher do right now? Returns None (wait)
+    or (kind, entry, index) with kind "chat", "grant", "verify" or
+    "reject". The ordering strategy is untouched: _select_locked()
+    names the entry that is next, this function only decides whether
+    it may start. Runs under _q_cond."""
+    if not _queue:
+        return None
+    entry = _select_locked()
+    if entry is None or _inflight is not None:
+        return None             # a chat request is running: all wait
+    if not entry.get("slot"):
+        if _slots:
+            # Image work is still running; the chat request is next and
+            # waits for it. Hold it, so that no later image request
+            # overtakes it by affinity (helper tasks are never held —
+            # they do not force a switch, v5.1).
+            if not entry.get("task") and not entry["hold"]:
+                entry["hold"] = True
+                log_event(entry["model"],
+                          f"#{entry['qid']} next in line -> no further "
+                          f"image slot until it is served")
+            return None
+        return ("chat", entry, None)
+    idx, verdict = _candidate_locked(entry, time.time())
+    if verdict == "wait":
+        return None
+    if verdict == "none":
+        return ("reject", entry, None)
+    return (verdict, entry, idx)
+
+
+def _grant_locked(entry, idx):
+    """v5.5: hand the slot of instance idx to this queue entry. The slot
+    record starts in the state "granting" (granted is None) — the
+    acquire handler finishes it. Runs under _q_cond."""
+    global _last_model, _streak
+    inst = _comfy[idx]
+    slot = {
+        "slot_id": uuid.uuid4().hex[:12], "qid": entry["qid"],
+        "tag": entry["tag"], "label": entry.get("label"),
+        "instance": idx, "dispatched": time.time(),
+        "granted": None, "last_heartbeat": time.time(),
+        "first": not _slots,     # this slot opens an image phase
+    }
+    _slots[slot["slot_id"]] = slot
+    inst["slot"] = slot
+    _queue.remove(entry)
+    _streak = _streak + 1 if entry["model"] == _last_model else 1
+    _last_model = entry["model"]
+    entry["dispatched"] = slot["dispatched"]
+    entry["slot_rec"] = slot
+
+
+def _drop_slot_locked(slot, dirty=True):
+    """v5.5: remove a slot and free its instance. Runs under _q_cond."""
+    _slots.pop(slot["slot_id"], None)
+    inst = _comfy[slot["instance"]]
+    if inst["slot"] is slot:
+        inst["slot"] = None
+    if dirty:
+        inst["dirty"] = True     # image work happened since the last /free
+    _q_cond.notify_all()
+
+
+def _set_online_locked(inst, ok, now):
+    """Store a probe result; logs state changes. Runs under _q_cond."""
+    changed = inst["online"] is not ok
+    inst["online"] = ok
+    inst["checked"] = now
+    if changed:
+        log_event(SLOT_MODEL,
+                  f"instance {inst['name']} "
+                  f"{'reachable' if ok else 'NOT reachable'} ({inst['url']})")
+
+
 def dispatcher_loop():
     global _inflight, _last_model, _streak
     while True:
+        verify = None
+        wake = None
         with _q_cond:
-            while _inflight is not None or not _queue:
-                _q_cond.wait(timeout=5)
+            while True:
                 if _queue:
                     _purge_gone_locked()   # v5.1: drop stale waiters
-                if _inflight is None and _queue:
+                action = _next_action_locked()
+                if action is not None:
                     break
-                if _queue:
-                    _apply_wait_guarantees(time.time())
-            entry = _select_locked()
-            if entry is None:
-                continue
-            _queue.remove(entry)
-            if client_gone(entry["connection"]):
+                _q_cond.wait(timeout=5)
+            kind, entry, idx = action
+            if kind == "verify":
+                verify = (entry, idx)
+            elif kind == "reject":
+                _queue.remove(entry)
+                entry["rejected"] = "no ComfyUI instance reachable"
+                wake = entry
+            elif client_gone(entry["connection"]):
+                _queue.remove(entry)
                 entry["cancelled"] = True
-                entry["event"].set()
+                wake = entry
                 log_event(entry["model"],
                           f"#{entry['qid']} skipped (client left "
                           f"before dispatch)")
                 record_finished(entry["qid"], entry["tag"], entry["model"],
                                 "aborted")
+            elif kind == "grant":
+                _grant_locked(entry, idx)
+                wake = entry
+            else:                           # "chat"
+                _queue.remove(entry)
+                _streak = _streak + 1 if entry["model"] == _last_model else 1
+                _last_model = entry["model"]
+                entry["dispatched"] = time.time()
+                _inflight = entry
+                wake = entry
+        if wake is not None:
+            wake["event"].set()
+            continue
+        # v5.5: probe the instance outside the lock, then decide again —
+        # the entry is only granted if it is still the one that is next
+        # and the instance is still free.
+        entry, idx = verify
+        inst = _comfy[idx]
+        ok = comfy_probe(inst)
+        with _q_cond:
+            _set_online_locked(inst, ok, time.time())
+            if not ok or entry not in _queue or inst["slot"] is not None:
                 continue
-            _streak = _streak + 1 if entry["model"] == _last_model else 1
-            _last_model = entry["model"]
-            entry["dispatched"] = time.time()
-            _inflight = entry
+            if _inflight is not None or _select_locked() is not entry:
+                continue
+            if client_gone(entry["connection"]):
+                continue                    # the purge handles it
+            _grant_locked(entry, idx)
         entry["event"].set()
 
 
@@ -609,26 +1052,129 @@ def release_inflight():
 
 # ---------------- GPU slot (v5.3) ----------------
 
-def comfy_interrupt():
-    """Best-effort POST /interrupt at ComfyUI after a lease expiry, so an
-    orphaned image job does not compute against the resuming queue.
-    Only active if COMFY_URL is configured."""
-    if not COMFY_URL:
-        return
+def init_comfy_instances():
+    """v5.5: build the instance records from COMFY_INSTANCES (or the
+    legacy COMFY_URL). Without any configured instance one anonymous
+    "virtual" record keeps the single v5.3 slot working. Returns a list
+    of warnings for the start-up output."""
+    warnings = []
+    records = []
+    for i, raw in enumerate(COMFY_INSTANCES or []):
+        if not isinstance(raw, dict) or not str(raw.get("url") or "").strip():
+            warnings.append(f"COMFY_INSTANCES[{i}] ignored (needs a dict "
+                            f"with at least \"url\")")
+            continue
+        url = str(raw["url"]).strip().rstrip("/")
+        records.append({
+            "name": str(raw.get("name") or f"comfy{i + 1}").strip(),
+            "url": url,
+            "client_url": str(raw.get("client_url") or url).strip().rstrip("/"),
+        })
+    if not records and COMFY_URL:
+        url = str(COMFY_URL).strip().rstrip("/")
+        records.append({"name": "comfyui", "url": url, "client_url": None})
+    if not records:
+        records.append({"name": None, "url": "", "client_url": None,
+                        "virtual": True})
+    for r in records:
+        r.update({"online": None, "checked": 0.0, "dirty": False,
+                  "slot": None})
+    with _q_cond:
+        _comfy[:] = records
+    return warnings
+
+
+def real_instances():
+    """The configured instances (without the anonymous placeholder)."""
+    return [inst for inst in _comfy if not inst.get("virtual")]
+
+
+def _comfy_request(inst, method, path, payload=None, timeout=5):
+    """One short request to an instance; returns the HTTP status and
+    raises on transport errors."""
+    u = urlsplit(inst["url"])
+    conn = http.client.HTTPConnection(u.hostname, u.port or 80,
+                                      timeout=timeout)
     try:
-        u = urlsplit(COMFY_URL)
-        conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=5)
-        conn.request("POST", "/interrupt", body=b"",
-                     headers={"Content-Length": "0"})
+        if payload is None:
+            body, headers = (b"", {"Content-Length": "0"}) \
+                if method == "POST" else (None, {})
+        else:
+            body = json.dumps(payload).encode("utf-8")
+            headers = {"Content-Type": "application/json"}
+        conn.request(method, path, body=body, headers=headers)
         resp = conn.getresponse()
         resp.read()
+        return resp.status
+    finally:
         conn.close()
+
+
+def comfy_probe(inst) -> bool:
+    """v5.5: is the instance there? One GET /system_stats; any answer
+    below HTTP 500 counts. Never called under a lock."""
+    try:
+        return _comfy_request(inst, "GET", "/system_stats",
+                              timeout=COMFY_CHECK_TIMEOUT) < 500
+    except Exception:
+        return False
+
+
+def comfy_probe_all():
+    """v5.5: probe every configured instance now (in parallel) and store
+    the results — the on-demand check behind GET /proxy/comfy."""
+    targets = real_instances()
+    results = {}
+
+    def one(inst):
+        results[id(inst)] = comfy_probe(inst)
+
+    threads = [threading.Thread(target=one, args=(inst,), daemon=True)
+               for inst in targets]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    now = time.time()
+    with _q_cond:
+        for inst in targets:
+            _set_online_locked(inst, results.get(id(inst), False), now)
+        _q_cond.notify_all()     # a waiting image request may fit now
+
+
+def comfy_snapshot_locked(now):
+    """Instance list for the status (runs under _q_cond)."""
+    out = []
+    for inst in real_instances():
+        slot = inst["slot"]
+        out.append({
+            "name": inst["name"],
+            "url": inst["client_url"] or inst["url"],
+            "online": inst["online"],           # None = never probed
+            "checked_seconds_ago": (round(now - inst["checked"], 1)
+                                    if inst["checked"] else None),
+            "busy": slot is not None,
+            "label": slot["label"] if slot else None,
+            "tag": slot["tag"] if slot else None,
+        })
+    return out
+
+
+def comfy_interrupt(inst):
+    """Best-effort POST /interrupt at the instance of an expired lease,
+    so an orphaned image job does not compute against the resuming
+    queue. v5.5: only that one instance."""
+    if inst is None or inst.get("virtual"):
+        return
+    try:
+        status = _comfy_request(inst, "POST", "/interrupt")
         log_event(SLOT_MODEL,
-                  f"lease expiry -> POST /interrupt at ComfyUI "
-                  f"(HTTP {resp.status})")
+                  f"lease expiry -> POST /interrupt at {inst['name']} "
+                  f"(HTTP {status})")
     except Exception as exc:
         log_event(SLOT_MODEL,
-                  f"lease expiry -> ComfyUI interrupt failed ({exc})")
+                  f"lease expiry -> interrupt at {inst['name']} "
+                  f"failed ({exc})")
 
 
 def load_handover_settings() -> bool:
@@ -684,9 +1230,9 @@ def handover_state() -> dict:
     else:
         eff = {"free_comfy": False, "unload_ollama": False}
     snap["effective"] = eff
-    if eff["free_comfy"] and not COMFY_URL:
-        snap["note"] = ("free_comfy is on but COMFY_URL is empty -> "
-                        "that direction stays inactive")
+    if eff["free_comfy"] and not real_instances():
+        snap["note"] = ("free_comfy is on but no ComfyUI instance is "
+                        "configured -> that direction stays inactive")
     return snap
 
 
@@ -696,39 +1242,44 @@ def _handover_flags():
     return eff["free_comfy"], eff["unload_ollama"]
 
 
-def comfy_free_request() -> int:
+def comfy_free_request(inst) -> int:
     """v5.4: POST ComfyUI's native /free (unload models + clear caches).
     Returns the HTTP status; raises on transport errors."""
-    u = urlsplit(COMFY_URL)
-    conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=30)
-    payload = json.dumps({"unload_models": True,
-                          "free_memory": True}).encode("utf-8")
-    conn.request("POST", "/free", body=payload,
-                 headers={"Content-Type": "application/json"})
-    resp = conn.getresponse()
-    resp.read()
-    conn.close()
-    return resp.status
+    return _comfy_request(inst, "POST", "/free",
+                          {"unload_models": True, "free_memory": True},
+                          timeout=30)
 
 
 def clean_handover_before_chat(model):
     """v5.4: if image work happened since the last /free, hand the GPU to
     the chat side clean. One attempt per image session, success or not —
-    a dead ComfyUI must not add latency to every following chat."""
-    global _comfy_dirty
+    a dead ComfyUI must not add latency to every following chat.
+    v5.5: per instance — every instance that has worked since its last
+    /free gets one, all of them in parallel (the chat models may need
+    every card)."""
     free_comfy, _ = _handover_flags()
-    if not free_comfy or not COMFY_URL:
+    if not free_comfy:
         return
     with _q_cond:
-        if not _comfy_dirty:
-            return
-        _comfy_dirty = False
-    try:
-        status = comfy_free_request()
-        log_event(model, f"clean handover: ComfyUI /free before dispatch "
-                         f"(HTTP {status})")
-    except Exception as exc:
-        log_event(model, f"clean handover: ComfyUI /free failed ({exc})")
+        targets = [inst for inst in real_instances() if inst["dirty"]]
+        for inst in targets:
+            inst["dirty"] = False
+
+    def one(inst):
+        try:
+            status = comfy_free_request(inst)
+            log_event(model, f"clean handover: ComfyUI /free at "
+                             f"{inst['name']} before dispatch (HTTP {status})")
+        except Exception as exc:
+            log_event(model, f"clean handover: ComfyUI /free at "
+                             f"{inst['name']} failed ({exc})")
+
+    threads = [threading.Thread(target=one, args=(inst,), daemon=True)
+               for inst in targets]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
 
 
 def clean_handover_before_slot():
@@ -762,27 +1313,28 @@ def clean_handover_before_slot():
 
 
 def slot_watchdog_loop():
-    """Background thread: expires the granted slot after LEASE_TTL seconds
-    without a heartbeat and frees the inflight position."""
-    global _slot, _inflight, _comfy_dirty
+    """Background thread: expires granted slots after LEASE_TTL seconds
+    without a heartbeat and frees their instance. Slots that are still
+    being granted (Ollama unload running) are left alone."""
     while True:
         time.sleep(SLOT_WATCH_INTERVAL)
+        expired = []
         with _q_cond:
-            if _slot is None or \
-                    time.time() - _slot["last_heartbeat"] <= LEASE_TTL:
-                continue
-            expired = _slot
-            _slot = None
-            _comfy_dirty = True          # v5.4: image work happened
-            if _inflight is not None and _inflight.get("slot"):
-                _inflight = None
-            _q_cond.notify_all()
-        log_event(SLOT_MODEL,
-                  f"#{expired['qid']} slot {expired['slot_id']} lease "
-                  f"expired ({LEASE_TTL} s without heartbeat) -> released")
-        record_finished(expired["qid"], expired["tag"], SLOT_MODEL,
-                        "lease_expired")
-        comfy_interrupt()
+            now = time.time()
+            for slot in list(_slots.values()):
+                if slot["granted"] is None \
+                        or now - slot["last_heartbeat"] <= LEASE_TTL:
+                    continue
+                _drop_slot_locked(slot)
+                expired.append((slot, _comfy[slot["instance"]]))
+        for slot, inst in expired:
+            where = f" at {inst['name']}" if inst.get("name") else ""
+            log_event(SLOT_MODEL,
+                      f"#{slot['qid']} slot {slot['slot_id']}{where} lease "
+                      f"expired ({LEASE_TTL} s without heartbeat) -> released")
+            record_finished(slot["qid"], slot["tag"], SLOT_MODEL,
+                            "lease_expired")
+            comfy_interrupt(inst)
 
 
 # ---------------- Kill registry (v5.3) ----------------
@@ -846,6 +1398,19 @@ def status_snapshot() -> dict:
             }
             for i, e in enumerate(_predict_order_locked())
         ]
+        # v5.5: all running image slots, oldest first
+        slots = [
+            {
+                "qid": sl["qid"],
+                "tag": sl["tag"],
+                "label": sl["label"],
+                "instance": _comfy[sl["instance"]]["name"],
+                "state": "granting" if sl["granted"] is None else "running",
+                "since_seconds": round(now - sl["dispatched"], 1),
+            }
+            for sl in sorted(_slots.values(), key=lambda x: x["dispatched"])
+        ]
+        comfy = comfy_snapshot_locked(now)
         inflight = None
         if _inflight is not None:
             inflight = {
@@ -853,11 +1418,24 @@ def status_snapshot() -> dict:
                 "model": _inflight["model"],
                 "tag": _inflight["tag"],
                 "task": _inflight.get("task"),
-                "kind": "image" if _inflight.get("slot") else None,  # v5.3
-                "label": _inflight.get("label"),                     # v5.3
+                "kind": None,
+                "label": None,
                 "since_seconds": round(
                     now - _inflight.get("dispatched", _inflight["arrived"]), 1
                 ),
+            }
+        elif slots:
+            # v5.5: compatibility — clients that only know "inflight"
+            # (older filters and pipes) see the oldest image slot here
+            oldest = slots[0]
+            inflight = {
+                "qid": oldest["qid"],
+                "model": SLOT_MODEL,
+                "tag": oldest["tag"],
+                "task": None,
+                "kind": "image",                                     # v5.3
+                "label": oldest["label"],                            # v5.3
+                "since_seconds": oldest["since_seconds"],
             }
     return {
         "timestamp": time.time(),
@@ -865,6 +1443,8 @@ def status_snapshot() -> dict:
         "total_active": sum(m["active"] for m in models.values()),
         "loaded_models": sorted(loaded) if loaded is not None else None,
         "inflight": inflight,
+        "slots": slots,                 # v5.5
+        "comfy": comfy,                 # v5.5
         "queue": queue,
         "recent_finished": recent_finished,
         "last_truncated": truncated,
@@ -954,43 +1534,82 @@ class OllamaProxy(BaseHTTPRequestHandler):
 
     def _handle_acquire(self, obj: dict):
         """Blocking long-poll: queues as pseudo-model SLOT_MODEL and
-        answers with a slot_id once the GPU is free. The open connection
-        is the waiter's liveness signal (socket peek)."""
-        global _slot
+        answers with a slot_id once an instance is free. The open
+        connection is the waiter's liveness signal (socket peek).
+        v5.5: "multi": true in the body marks a client that renders on
+        the instance named in the answer ("instance", "comfy_url")."""
         req_id = next_id()
         label = str(obj.get("label") or "").strip()[:80] or None
         tag = obj.get("tag")
+        multi = obj.get("multi") is True
         entry = make_entry(req_id, SLOT_MODEL, tag, self.connection,
-                           slot=True, label=label)
+                           slot=True, label=label, multi=multi)
         with _q_cond:
             _queue.append(entry)
             _q_cond.notify_all()
         log_event(SLOT_MODEL, f"#{req_id} slot requested"
                               f"{' (label ' + label + ')' if label else ''}"
-                              f"{' (tag ' + str(tag) + ')' if tag else ''}")
+                              f"{' (tag ' + str(tag) + ')' if tag else ''}"
+                              f"{' (multi)' if multi else ''}")
         entry["event"].wait()      # unbounded (v5.3) — liveness via peek
         if entry["cancelled"]:
             return                 # client left while waiting; already logged
-        clean_handover_before_slot()                     # v5.4
-        slot_id = uuid.uuid4().hex[:12]
+        if entry["rejected"]:      # v5.5: no instance answered
+            log_event(SLOT_MODEL, f"#{req_id} slot refused "
+                                  f"({entry['rejected']})")
+            record_finished(req_id, tag, SLOT_MODEL, "error")
+            with _q_cond:
+                instances = comfy_snapshot_locked(time.time())
+            try:
+                self._send_json({"error": entry["rejected"],
+                                 "instances": instances}, 503)
+            except (BrokenPipeError, ConnectionError, OSError):
+                pass
+            return
+        slot = entry["slot_rec"]
+        inst = _comfy[slot["instance"]]
+        slot_id = slot["slot_id"]
+        where = f" at {inst['name']}" if inst.get("name") else ""
+        # v5.4: unload Ollama before the image job — v5.5: only for the
+        # slot that opens an image phase. Later slots wait here until
+        # that unload is through, then pass.
+        try:
+            with _phase_lock:
+                if slot["first"]:
+                    clean_handover_before_slot()
+        except Exception as exc:
+            # Safety net: a slot must never stay in "granting" for good.
+            with _q_cond:
+                if slot_id in _slots:
+                    _drop_slot_locked(slot, dirty=False)
+            log_event(SLOT_MODEL, f"#{req_id} slot {slot_id} grant failed "
+                                  f"({exc!r}) -> rolled back")
+            record_finished(req_id, tag, SLOT_MODEL, "error")
+            try:
+                self._send_json({"error": f"grant failed: {exc!r}"}, 500)
+            except (BrokenPipeError, ConnectionError, OSError):
+                pass
+            return
         now = time.time()
         with _q_cond:
-            _slot = {"slot_id": slot_id, "qid": req_id, "tag": tag,
-                     "label": label, "granted": now, "last_heartbeat": now}
-        log_event(SLOT_MODEL, f"#{req_id} slot {slot_id} granted"
+            slot["granted"] = now
+            slot["last_heartbeat"] = now
+        log_event(SLOT_MODEL, f"#{req_id} slot {slot_id}{where} granted"
                               f"{' (label ' + label + ')' if label else ''}")
+        answer = {"slot_id": slot_id, "lease_ttl": LEASE_TTL}
+        if not inst.get("virtual"):
+            answer["instance"] = inst["name"]
+            if inst["client_url"]:
+                answer["comfy_url"] = inst["client_url"]
         try:
-            self._send_json({"slot_id": slot_id, "lease_ttl": LEASE_TTL})
+            if client_gone(self.connection):   # v5.5: left during the unload
+                raise ConnectionError("client left before delivery")
+            self._send_json(answer)
         except (BrokenPipeError, ConnectionError, OSError):
             # Holder vanished between grant and delivery -> roll back.
             with _q_cond:
-                if _slot is not None and _slot["slot_id"] == slot_id:
-                    _slot = None
-                    release_needed = _inflight is entry
-                else:
-                    release_needed = False
-            if release_needed:
-                release_inflight()
+                if slot_id in _slots:
+                    _drop_slot_locked(slot, dirty=False)
             log_event(SLOT_MODEL, f"#{req_id} slot {slot_id} holder left "
                                   f"before delivery -> rolled back")
             record_finished(req_id, tag, SLOT_MODEL, "aborted")
@@ -998,35 +1617,41 @@ class OllamaProxy(BaseHTTPRequestHandler):
     def _handle_heartbeat(self, obj: dict):
         sid = str(obj.get("slot_id") or "")
         with _q_cond:
-            ok = _slot is not None and _slot["slot_id"] == sid
+            slot = _slots.get(sid)
+            ok = slot is not None
             if ok:
-                _slot["last_heartbeat"] = time.time()
+                slot["last_heartbeat"] = time.time()
         if ok:
             self._send_json({"ok": True})
         else:
             self._send_json({"ok": False, "reason": "unknown"})
 
     def _handle_release(self, obj: dict):
-        global _slot, _comfy_dirty
         sid = str(obj.get("slot_id") or "")
-        released = None
         with _q_cond:
-            if _slot is not None and _slot["slot_id"] == sid:
-                released = _slot
-                _slot = None
-                _comfy_dirty = True      # v5.4: image work happened
-                release_needed = (_inflight is not None
-                                  and _inflight.get("slot"))
+            released = _slots.get(sid)
+            if released is not None:
+                _drop_slot_locked(released)
         if released is None:
             self._send_json({"ok": True, "note": "unknown"})
             return
-        if release_needed:
-            release_inflight()
+        inst = _comfy[released["instance"]]
+        where = f" at {inst['name']}" if inst.get("name") else ""
+        held = round(time.time() - (released["granted"]
+                                    or released["dispatched"]), 1)
         log_event(SLOT_MODEL,
-                  f"#{released['qid']} slot {sid} released (held "
-                  f"{round(time.time() - released['granted'], 1)} s)")
+                  f"#{released['qid']} slot {sid}{where} released "
+                  f"(held {held} s)")
         record_finished(released["qid"], released["tag"], SLOT_MODEL, "done")
         self._send_json({"ok": True})
+
+    def _handle_comfy(self):
+        """v5.5: the on-demand check — probe every instance now and
+        answer with the fresh list."""
+        comfy_probe_all()
+        with _q_cond:
+            instances = comfy_snapshot_locked(time.time())
+        self._send_json({"instances": instances})
 
     def _handle_handover(self, obj: dict):
         """v5.4: read/adjust the clean-handover switches at runtime.
@@ -1163,6 +1788,9 @@ class OllamaProxy(BaseHTTPRequestHandler):
         if self.command == "GET" and self.path.rstrip("/") == "/proxy/handover":
             self._send_json(handover_state())               # v5.4
             return
+        if self.command == "GET" and self.path.rstrip("/") == "/proxy/comfy":
+            self._handle_comfy()                            # v5.5
+            return
         if self.command == "POST":                       # v5.3: slot + admin
             route = self.path.rstrip("/")
             if route in ("/proxy/acquire", "/proxy/heartbeat",
@@ -1245,8 +1873,7 @@ class OllamaProxy(BaseHTTPRequestHandler):
             # v5.3: a request of the current slot holder (translation step)
             # bypasses the queue; a stale marker queues normally.
             with _q_cond:
-                bypass = (_slot is not None
-                          and _slot["slot_id"] == str(slot_marker))
+                bypass = str(slot_marker) in _slots   # v5.5: any live slot
             if bypass:
                 log_event(model, f"#{req_id} slot pass-through "
                                  f"(slot {slot_marker})")
@@ -1269,6 +1896,19 @@ class OllamaProxy(BaseHTTPRequestHandler):
             if entry["cancelled"]:
                 return  # client is gone; nothing left to do
             clean_handover_before_chat(model)            # v5.4
+
+        # v5.5: with several slot holders, their pass-through requests
+        # take turns — still exactly one generation at a time at Ollama.
+        bypass_locked = False
+        if bypass:
+            _bypass_lock.acquire()
+            bypass_locked = True
+            if client_gone(self.connection):
+                _bypass_lock.release()
+                log_event(model, f"#{req_id} skipped (client left before "
+                                 f"the pass-through started)")
+                record_finished(req_id, tag, model, "aborted")
+                return
 
         sniffer = None
         loading = False
@@ -1393,8 +2033,10 @@ class OllamaProxy(BaseHTTPRequestHandler):
                 track_end(model, req_id, reason)
                 record_finished(req_id, tag, model, reason,
                                 truncated=bool(trunc_reason))
-                if not bypass:               # v5.3: the slot owns inflight
+                if not bypass:               # v5.3: slot holders bypass
                     release_inflight()
+            if bypass_locked:                # v5.5
+                _bypass_lock.release()
 
         if log_file:
             raw = b"".join(received).decode("utf-8", errors="replace")
@@ -1416,10 +2058,13 @@ class OllamaProxy(BaseHTTPRequestHandler):
 
 def main():
     if LOG_REQUESTS:
-        LOG_DIR.mkdir(exist_ok=True)
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+    comfy_warnings = init_comfy_instances()                           # v5.5
     threading.Thread(target=dispatcher_loop, daemon=True).start()
     threading.Thread(target=ps_cache_loop, daemon=True).start()
     threading.Thread(target=slot_watchdog_loop, daemon=True).start()  # v5.3
+    for w in _local_settings["warnings"]:
+        service_log("WARNING settings: " + w)
     try:
         server = ThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), OllamaProxy)
     except OSError as exc:
@@ -1430,19 +2075,39 @@ def main():
     service_log(f"START Proxy v{PROXY_VERSION} "
                 f"http://{LISTEN_HOST}:{LISTEN_PORT} -> "
                 f"http://{UPSTREAM_HOST}:{UPSTREAM_PORT}, logging "
-                f"{'on (' + str(LOG_DIR) + ')' if LOG_REQUESTS else 'off'}")
+                f"{'on (' + str(LOG_DIR) + ')' if LOG_REQUESTS else 'off'}, "
+                f"settings: {local_settings_summary()}")
     print(f"Alpaka Ollama Log Proxy v{PROXY_VERSION} (queue + continuation "
           f"priority + ps cache + finish reasons + task detection + GPU "
-          f"slots) running: http://{LISTEN_HOST}:{LISTEN_PORT} -> "
+          f"slots + ComfyUI instances) running: "
+          f"http://{LISTEN_HOST}:{LISTEN_PORT} -> "
           f"http://{UPSTREAM_HOST}:{UPSTREAM_PORT}")
+    print(f"Local settings: {local_settings_summary()}")
+    for w in _local_settings["warnings"]:
+        print("WARNING: " + w)
     print(f"Status: http://{LISTEN_HOST}:{LISTEN_PORT}/proxy/status "
           f"(reads the cache only, refreshed every {PS_CACHE_INTERVAL} s)")
     print(f"Strategy: continuations first, then guarantees, then "
           f"affinity (cap {FAIRNESS_MAX_STREAK} identical / "
           f"{FAIRNESS_MAX_WAIT} s)")
+    instances = real_instances()
     print(f"GPU slots: /proxy/acquire | heartbeat | release, lease "
           f"{LEASE_TTL} s, on expiry "
-          f"{'POST /interrupt at ' + COMFY_URL if COMFY_URL else 'release only (COMFY_URL not set)'}")
+          f"{'POST /interrupt at the instance of the slot' if instances else 'release only (no ComfyUI instance configured)'}")
+    for w in comfy_warnings:
+        print("WARNING: " + w)
+    if instances:
+        print(f"ComfyUI instances ({len(instances)}, in order of "
+              f"preference, one image slot each — checked on demand, "
+              f"GET /proxy/comfy probes now):")
+        for i, inst in enumerate(instances, start=1):
+            client = (f" (clients: {inst['client_url']})"
+                      if inst["client_url"]
+                      and inst["client_url"] != inst["url"] else "")
+            print(f"  {i}. {inst['name']}: {inst['url']}{client}")
+    else:
+        print("ComfyUI instances: none configured -> one anonymous image "
+              "slot, no /free, no /interrupt")
     print(f"Admin: /proxy/kill-tasks (abort running tracked requests), "
           f"/proxy/unload (keep_alive 0)")
     loaded = load_handover_settings()
@@ -1455,7 +2120,7 @@ def main():
               f"{'on' if eff['free_comfy'] else 'off'}, "
               f"Ollama unload before slots: "
               f"{'on' if eff['unload_ollama'] else 'off'}")
-    src = SETTINGS_FILE.name if loaded else "file-head defaults"
+    src = SETTINGS_FILE.name if loaded else "start-up defaults"
     print(f"Clean handover: {st['mode']} ({detail}) — from {src}, "
           f"switchable via /proxy/handover")
     if st.get("note"):
