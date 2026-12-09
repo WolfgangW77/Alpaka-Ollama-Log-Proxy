@@ -3,7 +3,7 @@
 """
 title: Alpaka Ollama Log Proxy
 author: Wolfgang Weber (WolfgangW77 on github)
-version: 5.5
+version: 5.6
 license: MIT
 description: Ollama proxy with its own request queue: listens on 127.0.0.1:11435 and hands tracked requests (chat/generate) to Ollama (127.0.0.1:11436) ONE AT A TIME — the order is decided by this proxy. Since v5.3 it also arbitrates the GPU between Ollama and ComfyUI via a slot mechanism (acquire/heartbeat/release with lease) and offers admin clean-up endpoints (kill-tasks, unload); since v5.5 it knows several ComfyUI instances (one image slot per instance, images in parallel, chats still exclusive). Exposes queue, phases and finish reasons via GET /proxy/status and logs every exchange. Local settings (ports, ComfyUI instances, ...) come from a .env file next to the script (v5.5).
 
@@ -230,6 +230,21 @@ v5.5  Several ComfyUI instances (one per GPU), image jobs in parallel.
       default stays in force. The built-in COMFY_INSTANCES list is
       empty: no ComfyUI instance unless one is configured. .gitignore
       additionally covers alpaka_settings.json (runtime state).
+v5.6  Progress of an image series in the status (display only). A
+      series of the ComfyUI pipe holds its slot(s) until its last
+      image, so "2 running image jobs" told a waiting request nothing
+      about how long that takes. The slot holder may now say how many
+      jobs its series has and how many are finished: optional integer
+      fields "jobs_total" and "jobs_done" in the body of POST
+      /proxy/acquire and POST /proxy/heartbeat (a heartbeat with them
+      updates the numbers, one without leaves them as they are). The
+      status passes them on: "slots" entries carry "jobs_total" and
+      "jobs_done", waiting image entries in "queue" carry
+      "jobs_total" (null where the client did not say). Slots of one
+      series share their "tag"; grouping them and wording the text is
+      up to the clients (Ollama-Status filter v0.15.0, pipe v0.20.0).
+      Invalid values are ignored. Scheduling is untouched; clients
+      that do not send the fields behave exactly as before.
 
 Stop with Ctrl+C. Python standard library only.
 _forward() remains the hook for further extensions.
@@ -255,7 +270,7 @@ from urllib.parse import urlsplit
 # this script (see LOCAL_SETTINGS further down and .env.example).
 LISTEN_HOST, LISTEN_PORT = "127.0.0.1", 11435
 UPSTREAM_HOST, UPSTREAM_PORT = "127.0.0.1", 11436  # v4.9: Ollama local only, port 11436
-PROXY_VERSION = "5.5"
+PROXY_VERSION = "5.6"
 LOG_DIR = Path(__file__).resolve().parent / "proxy-logs"
 SERVICE_LOG = Path(__file__).resolve().parent / "alpaka.log"   # v4.7
 
@@ -771,8 +786,17 @@ def classify_task(body_obj: dict):
     return "task"
 
 
+def _jobs_number(value):
+    """v5.6: a job count from a client (jobs_total / jobs_done) or None
+    if it is missing or not a sensible whole number."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if 0 <= value <= 100000 else None
+
+
 def make_entry(qid, model, tag, connection, continuation=False, task=None,
-               slot=False, label=None, multi=False):
+               slot=False, label=None, multi=False, jobs_total=None,
+               jobs_done=None):
     return {
         "qid": qid, "model": model, "tag": tag, "task": task,
         "arrived": time.time(),
@@ -786,6 +810,8 @@ def make_entry(qid, model, tag, connection, continuation=False, task=None,
                                         # guaranteed but never displayed)
         "rejected": None,               # v5.5: refusal reason of a slot request
         "slot_rec": None,               # v5.5: the slot record once dispatched
+        "jobs_total": jobs_total,       # v5.6: size and progress of the
+        "jobs_done": jobs_done,         # holder's series (display only)
     }
 
 
@@ -951,6 +977,8 @@ def _grant_locked(entry, idx):
         "instance": idx, "dispatched": time.time(),
         "granted": None, "last_heartbeat": time.time(),
         "first": not _slots,     # this slot opens an image phase
+        "jobs_total": entry.get("jobs_total"),   # v5.6
+        "jobs_done": entry.get("jobs_done"),     # v5.6
     }
     _slots[slot["slot_id"]] = slot
     inst["slot"] = slot
@@ -1392,6 +1420,7 @@ def status_snapshot() -> dict:
                 "task": e.get("task"),
                 "kind": "image" if e.get("slot") else None,   # v5.3
                 "label": e.get("label"),                      # v5.3
+                "jobs_total": e.get("jobs_total"),            # v5.6
                 "waited_seconds": round(now - e["arrived"], 1),
                 "guaranteed": e["guaranteed"],
                 "continuation": e.get("continuation", False),
@@ -1407,6 +1436,8 @@ def status_snapshot() -> dict:
                 "instance": _comfy[sl["instance"]]["name"],
                 "state": "granting" if sl["granted"] is None else "running",
                 "since_seconds": round(now - sl["dispatched"], 1),
+                "jobs_total": sl.get("jobs_total"),           # v5.6
+                "jobs_done": sl.get("jobs_done"),             # v5.6
             }
             for sl in sorted(_slots.values(), key=lambda x: x["dispatched"])
         ]
@@ -1537,13 +1568,17 @@ class OllamaProxy(BaseHTTPRequestHandler):
         answers with a slot_id once an instance is free. The open
         connection is the waiter's liveness signal (socket peek).
         v5.5: "multi": true in the body marks a client that renders on
-        the instance named in the answer ("instance", "comfy_url")."""
+        the instance named in the answer ("instance", "comfy_url").
+        v5.6: optional "jobs_total" / "jobs_done" (size and progress of
+        the holder's series) are passed on in the status."""
         req_id = next_id()
         label = str(obj.get("label") or "").strip()[:80] or None
         tag = obj.get("tag")
         multi = obj.get("multi") is True
         entry = make_entry(req_id, SLOT_MODEL, tag, self.connection,
-                           slot=True, label=label, multi=multi)
+                           slot=True, label=label, multi=multi,
+                           jobs_total=_jobs_number(obj.get("jobs_total")),
+                           jobs_done=_jobs_number(obj.get("jobs_done")))
         with _q_cond:
             _queue.append(entry)
             _q_cond.notify_all()
@@ -1621,6 +1656,11 @@ class OllamaProxy(BaseHTTPRequestHandler):
             ok = slot is not None
             if ok:
                 slot["last_heartbeat"] = time.time()
+                # v5.6: progress of the holder's series, if it says so
+                for key in ("jobs_total", "jobs_done"):
+                    number = _jobs_number(obj.get(key))
+                    if number is not None:
+                        slot[key] = number
         if ok:
             self._send_json({"ok": True})
         else:

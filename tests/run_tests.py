@@ -1,5 +1,5 @@
-"""Simulation tests for the Alpaka proxy v5.5 (two ComfyUI
-instances, local settings file).
+"""Simulation tests for the Alpaka proxy v5.5/v5.6 (two ComfyUI
+instances, local settings file, progress of a series in the status).
 
 Usage: python3 run_tests.py /path/to/alpaka_ollama_log_proxy.py
 Starts a fake Ollama (11436), two fake ComfyUI instances (8189, 8190)
@@ -49,11 +49,12 @@ def events():
 
 
 class Acq(threading.Thread):
-    def __init__(self, label, multi, tag=None):
+    def __init__(self, label, multi, tag=None, **extra):
         super().__init__(daemon=True)
         self.body = {"label": label, "tag": tag or label}
         if multi:
             self.body["multi"] = True
+        self.body.update(extra)     # v5.6: jobs_total / jobs_done
         self.status = None
         self.data = None
         self.t_done = None
@@ -475,6 +476,51 @@ def t_mixed(ollama, c0, c1):
     check("idle after T11", wait_until(idle))
 
 
+def t_progress(ollama, c0, c1):
+    print("T15 progress of a series in the status (v5.6)")
+
+    def beat(a, **fields):
+        return req("POST", "/proxy/heartbeat", {"slot_id": a.sid, **fields})
+
+    def slot(tag_or_label):
+        return next(sl for sl in status()["slots"] if sl["label"] == tag_or_label)
+
+    s1 = Acq("S1", multi=True, tag="series", jobs_total=10, jobs_done=0)
+    s2 = Acq("S2", multi=True, tag="series", jobs_total=10, jobs_done=0)
+    check("both slots of the series granted", s1.granted() and s2.granted())
+    st = status()
+    check("slots show size and progress from the acquire",
+          [(sl["jobs_total"], sl["jobs_done"]) for sl in st["slots"]] == [(10, 0), (10, 0)], str(st["slots"]))
+    check("both slots carry the same tag", {sl["tag"] for sl in st["slots"]} == {"series"})
+    check("heartbeat with progress is accepted", beat(s1, jobs_total=10, jobs_done=3)[1].get("ok") is True)
+    check("status follows the heartbeat", (slot("S1")["jobs_total"], slot("S1")["jobs_done"]) == (10, 3), str(slot("S1")))
+    check("the other slot keeps its own numbers", slot("S2")["jobs_done"] == 0)
+    beat(s1)
+    check("heartbeat without numbers leaves them", slot("S1")["jobs_done"] == 3)
+    beat(s1, jobs_done="vier", jobs_total=-2)
+    check("invalid numbers are ignored", (slot("S1")["jobs_total"], slot("S1")["jobs_done"]) == (10, 3), str(slot("S1")))
+    beat(s1, jobs_done=True)
+    check("a boolean is not a number", slot("S1")["jobs_done"] == 3)
+    w1 = Acq("W1", multi=True, tag="waiting", jobs_total=6, jobs_done=0)
+    w2 = Acq("W2", multi=True, tag="plain")
+    time.sleep(0.6)
+    q = {e["label"]: e for e in status()["queue"]}
+    check("waiting series shows its size", q.get("W1", {}).get("jobs_total") == 6, str(q))
+    check("waiting job without numbers shows null", "W2" in q and q["W2"]["jobs_total"] is None, str(q))
+    release(s1)
+    check("waiting series gets the freed slot", w1.granted())
+    check("its slot carries the numbers from the acquire",
+          (slot("W1")["jobs_total"], slot("W1")["jobs_done"]) == (6, 0), str(status()["slots"]))
+    release(s2)
+    check("plain job granted", w2.granted())
+    check("a slot without numbers shows null",
+          (slot("W2")["jobs_total"], slot("W2")["jobs_done"]) == (None, None), str(slot("W2")))
+    check("heartbeat of a client without numbers still works", beat(w2)[1].get("ok") is True)
+    release(w1)
+    release(w2)
+    check("idle after T15", wait_until(idle))
+
+
 def t_stress(ollama, c0, c1):
     print("T13 stress: 45 mixed requests, chat and image work never overlap")
     import random
@@ -582,7 +628,7 @@ def run_main(src):
         check("no polling while idle", c0.count("GET", "/system_stats") == 0 and c1.count("GET", "/system_stats") == 0)
         for t in (t_legacy, t_multi_parallel, t_chat_hold, t_task_not_held, t_offline,
                   t_comes_back, t_passthrough, t_lease, t_abort_waiting,
-                  t_chat_regression, t_mixed, t_stress):
+                  t_chat_regression, t_mixed, t_progress, t_stress):
             try:
                 t(ollama, c0, c1)
             except Exception:

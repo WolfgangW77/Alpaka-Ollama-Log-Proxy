@@ -1,7 +1,7 @@
 """
 title: Ollama Status
 author: Wolfgang Weber (WolfgangW77 on github)
-version: 0.14.0
+version: 0.15.0
 license: MIT
 description: Queue status display for the Alpaka Ollama Log Proxy (v4.7 or newer): exact queue position, continuation/guarantee hints, loading/thinking/generating phase, tool pauses, stop detection via OWUI's task registry, plain-language notes for waiting helper tasks and image jobs (Alpaka v5.3 GPU slots). Pipe models are excluded automatically. Status messages shown in the chat are in German.
 requirements: aiohttp
@@ -132,6 +132,29 @@ v0.14.0 Image jobs and visible loading phases (Alpaka v5.3+).
         phases are never swallowed again (the v0.13.2 cap hid them
         whenever a helper task was the one running).
         Display only — scheduling untouched.
+v0.15.0 Several running image jobs (Alpaka v5.5+). Alpaka can run one
+        image job per ComfyUI instance at the same time and lists
+        them in the new status field "slots". The queue text counts
+        every one of them instead of at most one: "Warteschlange:
+        noch 2 laufende Bildaufträge vor deiner Anfrage ...", compact
+        form "Warteschlange: 2 laufend, 1 wartend (davon 2
+        Bildaufträge) ...". Without "slots" (older proxies) the
+        count comes from "inflight" as before — nothing changes
+        there.
+        Image series: a series of the pipe (v0.20.0) holds a slot on
+        every instance until its last image, so "2 laufende
+        Bildaufträge" was misleading for whoever waits behind it.
+        Slots with the same tag now count as ONE series, and with
+        Alpaka v5.6+ (slots[].jobs_total / jobs_done) the text says
+        how many images are still to come: "Warteschlange: vor
+        deiner Anfrage läuft noch eine Bildserie (noch 4 von 10
+        Bildern) ...", mixed "Warteschlange: 1 laufende Bildserie
+        (noch 4 Bilder) und 1 wartende Anfrage vor deiner ...". The
+        number includes the images rendering right now. A waiting
+        slot request of a running series is not counted again; a
+        waiting series shows its size ("1 wartende Bildserie (6
+        Bilder)"). Without a series every text stays as it was.
+        Display only — scheduling untouched.
 """
 
 import asyncio
@@ -243,85 +266,218 @@ class Filter:
             return None
 
     @staticmethod
+    def _image_units(st: dict, ahead: list):
+        """v0.15.0: the image work in front of a request, in units.
+
+        Running: Alpaka v5.5+ lists ALL running image slots in "slots"
+        (one per ComfyUI instance); "inflight" names only the oldest.
+        Slots that share a tag belong to one request of the pipe. Such
+        a unit is a SERIES if it holds several slots or reports more
+        than one job (Alpaka v5.6+: jobs_total / jobs_done), otherwise
+        a single image job. Older proxies: at most one job, read from
+        inflight.
+        Waiting: queue entries with kind "image"; one that belongs to a
+        running series (its request for a further slot) is not counted
+        again, one with jobs_total > 1 is a waiting series.
+
+        Returns (run_img, run_series, wait_img, wait_series):
+        run_series is a list of (left, total), wait_series a list of
+        totals - None where the proxy or the pipe does not say."""
+
+        def number(value):
+            ok = isinstance(value, int) and not isinstance(value, bool)
+            return value if ok and value >= 0 else None
+
+        inflight = st.get("inflight") or {}
+        slots = st.get("slots")
+        run_img = 0
+        run_series: list = []
+        running_tags: set = set()
+        if isinstance(slots, list):
+            groups: dict = {}
+            for i, slot in enumerate(slots):
+                if not isinstance(slot, dict):
+                    continue
+                tag = slot.get("tag")
+                groups.setdefault(tag if tag else f"#{i}", []).append(slot)
+                if tag:
+                    running_tags.add(tag)
+            for members in groups.values():
+                totals = [number(m.get("jobs_total")) for m in members]
+                dones = [number(m.get("jobs_done")) for m in members]
+                totals = [t for t in totals if t is not None]
+                dones = [d for d in dones if d is not None]
+                total = max(totals) if totals else None
+                done = max(dones) if dones else None
+                if len(members) > 1 or (total or 0) > 1:
+                    left = total - done if (total is not None and done is not None) else None
+                    run_series.append((left, total))
+                else:
+                    run_img += 1
+        elif inflight.get("kind") == "image":
+            run_img = 1
+
+        wait_img = 0
+        wait_series: list = []
+        seen: set = set()
+        for q in ahead:
+            if q.get("kind") != "image":
+                continue
+            tag = q.get("tag")
+            if tag and (tag in running_tags or tag in seen):
+                continue  # a further slot for a unit already counted
+            if tag:
+                seen.add(tag)
+            total = number(q.get("jobs_total"))
+            if (total or 0) > 1:
+                wait_series.append(total)
+            else:
+                wait_img += 1
+        return run_img, run_series, wait_img, wait_series
+
+    @staticmethod
     def _queue_text(mine: dict, st: dict) -> str:
         pos = int(mine.get("position") or 0)
         guaranteed = bool(mine.get("guaranteed"))
         inflight = st.get("inflight") or {}
         running_models = st.get("models") or {}
-        running = 1 if (inflight or running_models) else 0
         running_is_task = bool(inflight.get("task"))
-        # v0.14.0: GPU slots of the ComfyUI pipe carry kind "image"
-        running_is_img = inflight.get("kind") == "image"
         # v0.13.1: split the entries ahead of ours into requests,
         # helper tasks (queue[].task, proxy v4.7+) and image jobs
         # (queue[].kind, proxy v5.3+).
         queue = st.get("queue") or []
         ahead = [q for q in queue if int(q.get("position") or 0) < pos]
-        wait_img = sum(1 for q in ahead if q.get("kind") == "image")
+        # v0.14.0: GPU slots of the ComfyUI pipe carry kind "image".
+        # v0.15.0: several of them can run at once, and the slots of
+        # one image series count as one unit (see _image_units).
+        run_img, run_series, wait_img, wait_series = Filter._image_units(st, ahead)
+        img_ahead = sum(1 for q in ahead if q.get("kind") == "image")
         wait_task = sum(1 for q in ahead if q.get("task") and q.get("kind") != "image")
-        wait_req = len(ahead) - wait_task - wait_img
+        wait_req = len(ahead) - wait_task - img_ahead
+        # A request at Ollama: chat mode and image mode exclude each
+        # other, so this is 0 while image slots are running.
+        inflight_is_img = inflight.get("kind") == "image"
+        run_other = 1 if (not inflight_is_img and (inflight or running_models)) else 0
+        if run_img or run_series:
+            run_other = 0
+        running = run_other + run_img + len(run_series)
+        waiting_total = wait_req + wait_task + wait_img + len(wait_series)
 
-        # v0.13.0: count the running request too. Strict serialisation
-        # means running is 0 or 1.
-        if running == 0 and not ahead:
+        # v0.13.0: count the running ones too.
+        if running == 0 and waiting_total == 0:
             text = "Deine Anfrage ist als Nächstes dran"
             if guaranteed:
                 text += " (garantierter Platz)"
             return text + " ..."
 
-        def group(
-            run_here: bool, wait: int, noun_sg: str, noun_pl: str, masc: bool = False
-        ):
+        def group(run_here: int, wait: int, noun_sg: str, noun_pl: str, masc: bool = False):
             # masc: "der Bildauftrag" needs -er endings in the singular
             parts = []
             if run_here:
-                parts.append("1 laufender" if masc else "1 laufende")
+                adj = "laufender" if (masc and run_here == 1) else "laufende"
+                parts.append(f"{run_here} {adj}")
             if wait:
                 adj = "wartender" if (masc and wait == 1) else "wartende"
                 parts.append(f"{wait} {adj}")
             if not parts:
                 return None
-            noun = noun_pl if (wait > 1) else noun_sg
+            # the noun follows the number right in front of it
+            noun = noun_pl if ((wait or run_here) > 1) else noun_sg
             return " und ".join(parts) + " " + noun
 
-        run_plain = running and not running_is_task and not running_is_img
-        g_req = group(run_plain, wait_req, "Anfrage", "Anfragen")
-        g_task = group(
-            running and running_is_task, wait_task, "Hilfsaufgabe", "Hilfsaufgaben"
-        )
-        g_img = group(
-            running and running_is_img,
-            wait_img,
-            "Bildauftrag",
-            "Bildaufträge",
-            masc=True,
-        )
-        groups = [g for g in (g_req, g_task, g_img) if g]
-        if len(groups) > 1:
-            # v0.13.2: compact form once the groups mix
-            task_total = wait_task + (1 if running_is_task else 0)
-            img_total = wait_img + (1 if running_is_img else 0)
-            bits = []
-            if running:
-                bits.append("1 laufend")
-            waiting_total = wait_req + wait_task + wait_img
-            if waiting_total:
-                bits.append(f"{waiting_total} wartend")
-            davon = []
-            if task_total:
-                davon.append(
-                    f"{task_total} Hilfsaufgabe{'n' if task_total != 1 else ''}"
+        run_plain = run_other if not running_is_task else 0
+        run_task = run_other if running_is_task else 0
+
+        if run_series or wait_series:
+            # v0.15.0: an image series is in front of us. One part per
+            # kind, running before waiting; the series say how many
+            # images are still to come where Alpaka (v5.6+) knows it.
+            def bilder(n: int) -> str:
+                return f"{n} Bild" if n == 1 else f"{n} Bilder"
+
+            lefts = [left for left, _ in run_series]
+            only_one = len(run_series) == 1 and running == 1 and waiting_total == 0
+            parts = []
+            if len(run_series) == 1:
+                left, total = run_series[0]
+                detail = ""
+                if left is not None and left > 0:
+                    detail = (
+                        f" (noch {left} von {total} Bildern)"
+                        if only_one
+                        else f" (noch {bilder(left)})"
+                    )
+                elif left is None and total:
+                    detail = f" ({bilder(total)})"
+                parts.append(f"1 laufende Bildserie{detail}")
+            elif run_series:
+                detail = ""
+                if all(left is not None for left in lefts) and sum(lefts) > 0:
+                    detail = f" (noch {bilder(sum(lefts))})"
+                parts.append(f"{len(run_series)} laufende Bildserien{detail}")
+            for g in (
+                group(run_img, 0, "Bildauftrag", "Bildaufträge", masc=True),
+                group(run_plain, 0, "Anfrage", "Anfragen"),
+                group(run_task, 0, "Hilfsaufgabe", "Hilfsaufgaben"),
+                group(0, wait_req, "Anfrage", "Anfragen"),
+                group(0, wait_task, "Hilfsaufgabe", "Hilfsaufgaben"),
+                group(0, wait_img, "Bildauftrag", "Bildaufträge", masc=True),
+            ):
+                if g:
+                    parts.append(g)
+            if len(wait_series) == 1:
+                detail = f" ({bilder(wait_series[0])})" if wait_series[0] else ""
+                parts.append(f"1 wartende Bildserie{detail}")
+            elif wait_series:
+                detail = ""
+                if all(wait_series):
+                    detail = f" ({bilder(sum(wait_series))})"
+                parts.append(f"{len(wait_series)} wartende Bildserien{detail}")
+            if only_one:
+                text = (
+                    "Warteschlange: vor deiner Anfrage läuft noch eine Bildserie"
+                    + parts[0][len("1 laufende Bildserie"):]
                 )
-            if img_total:
-                davon.append(
-                    f"{img_total} Bildauftr" + ("äge" if img_total != 1 else "ag")
+            else:
+                joined = parts[0] if len(parts) == 1 else (
+                    ", ".join(parts[:-1]) + " und " + parts[-1]
                 )
-            text = f"Warteschlange: {', '.join(bits)}"
-            if davon:
-                text += f" (davon {', '.join(davon)})"
+                last = parts[-1]
+                tail = (
+                    "vor deiner"
+                    if last.endswith(("Anfrage", "Anfragen"))
+                    else "vor deiner Anfrage"
+                )
+                text = f"Warteschlange: {joined} {tail}"
         else:
-            tail = "vor deiner" if groups[-1] is g_req else "vor deiner Anfrage"
-            text = f"Warteschlange: noch {groups[0]} {tail}"
+            g_req = group(run_plain, wait_req, "Anfrage", "Anfragen")
+            g_task = group(run_task, wait_task, "Hilfsaufgabe", "Hilfsaufgaben")
+            g_img = group(run_img, wait_img, "Bildauftrag", "Bildaufträge", masc=True)
+            groups = [g for g in (g_req, g_task, g_img) if g]
+            if len(groups) > 1:
+                # v0.13.2: compact form once the groups mix
+                task_total = wait_task + run_task
+                img_total = wait_img + run_img
+                bits = []
+                if running:
+                    bits.append(f"{running} laufend")
+                if waiting_total:
+                    bits.append(f"{waiting_total} wartend")
+                davon = []
+                if task_total:
+                    davon.append(
+                        f"{task_total} Hilfsaufgabe{'n' if task_total != 1 else ''}"
+                    )
+                if img_total:
+                    davon.append(
+                        f"{img_total} Bildauftr" + ("äge" if img_total != 1 else "ag")
+                    )
+                text = f"Warteschlange: {', '.join(bits)}"
+                if davon:
+                    text += f" (davon {', '.join(davon)})"
+            else:
+                tail = "vor deiner" if groups[-1] is g_req else "vor deiner Anfrage"
+                text = f"Warteschlange: noch {groups[0]} {tail}"
 
         # Suffix for the running one — exactly ONE of loading hint and
         # helper-task plain text. v0.14.0: while the model is loading,

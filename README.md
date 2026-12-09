@@ -127,8 +127,10 @@ ALPAKA_CLEAN_HANDOVER=on
 |---|---|
 | `models` | Per busy model: `active`, `state` (`loading` / `dispatched` / `thinking` / `responding`), `busy_seconds` |
 | `loaded_models` | Models currently loaded in Ollama (from a 2 s cache of `/api/ps`) |
-| `inflight` | The request currently being served: `qid`, `model`, `tag`, `task`, `since_seconds` |
-| `queue` | Waiting requests in predicted order: `position`, `model`, `tag`, `task`, `waited_seconds`, `guaranteed`, `continuation` |
+| `inflight` | The request currently being served: `qid`, `model`, `tag`, `task`, `kind`, `label`, `since_seconds` (while image slots run: the oldest of them, see `slots`) |
+| `slots` | Running image slots, oldest first (v5.5): `qid`, `tag`, `label`, `instance`, `state` (`granting` / `running`), `since_seconds`, and since v5.6 `jobs_total` / `jobs_done` – size and progress of the holder's series, if the client reports them (`null` otherwise). Slots of one series share their `tag` |
+| `comfy` | The configured ComfyUI instances (v5.5): `name`, `url`, `online` as last known, `checked_seconds_ago`, `busy`, `label`, `tag` |
+| `queue` | Waiting requests in predicted order: `position`, `model`, `tag`, `task`, `kind` (`image` for slot requests), `label`, `jobs_total` (v5.6, image entries), `waited_seconds`, `guaranteed`, `continuation` |
 | `recent_finished` | Last 20 finished calls, newest first: `qid`, `tag`, `model`, `reason` (`done` / `tool_calls` / `aborted` / `error`), `truncated`, `time` |
 | `last_truncated` | Most recent truncated response, if any |
 | `events` | Rolling event list (80 lines), e.g. `#118 enqueued (tag b82a…)`, `#118 dispatched to Ollama (active now 1, loading)`, `phase -> thinking`, `#118 request end (tool call, active now 0)` |
