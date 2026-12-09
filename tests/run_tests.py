@@ -49,6 +49,14 @@ def events():
 
 
 class Acq(threading.Thread):
+    """A slot request in its own thread (POST /proxy/acquire blocks until
+    the slot is granted). Two requests started right after each other
+    reach the proxy in either order, and the one that arrives first gets
+    the first free instance and the earlier place in the queue. A test
+    that relies on the order therefore waits for the first request -
+    granted() once it has its slot, queued() while it has to wait -
+    before it starts the next one."""
+
     def __init__(self, label, multi, tag=None, **extra):
         super().__init__(daemon=True)
         self.body = {"label": label, "tag": tag or label}
@@ -70,6 +78,11 @@ class Acq(threading.Thread):
     def granted(self, wait=3.0):
         self.join(wait)
         return self.status == 200 and isinstance(self.data, dict) and "slot_id" in self.data
+
+    def queued(self, wait=3.0):
+        """True once the request shows up in the proxy's queue."""
+        label = self.body["label"]
+        return wait_until(lambda: any(e.get("label") == label for e in status()["queue"]), wait)
 
     @property
     def sid(self):
@@ -273,6 +286,7 @@ def t_multi_parallel(ollama, c0, c1):
 def t_chat_hold(ollama, c0, c1):
     print("T3 chat is exclusive and held: no further image slot once a chat is next")
     m1 = Acq("H1", multi=True)
+    m1.granted()                               # H1 first: it gets instance 1
     m2 = Acq("H2", multi=True)
     check("two slots granted", m1.granted() and m2.granted())
     free0, free1 = c0.count("POST", "/free"), c1.count("POST", "/free")
@@ -380,6 +394,7 @@ def t_comes_back(ollama, c0, c1):
 def t_passthrough(ollama, c0, c1):
     print("T7 slot pass-through (translation) is serialised; stale marker queues")
     m1 = Acq("P1", multi=True)
+    m1.granted()
     m2 = Acq("P2", multi=True)
     check("two slots granted", m1.granted() and m2.granted())
     ollama.max_active = 0
@@ -402,8 +417,10 @@ def t_passthrough(ollama, c0, c1):
 def t_lease(ollama, c0, c1):
     print(f"T8 lease expiry ({LEASE} s) interrupts only the instance of that slot")
     m1 = Acq("E1", multi=True)
+    m1.granted()                               # E1 first: it gets instance 1
     m2 = Acq("E2", multi=True)
-    check("two slots granted", m1.granted() and m2.granted())
+    check("two slots granted", m1.granted() and m2.granted()
+          and (m1.inst, m2.inst) == ("RTX 5070 Ti", "RTX 5060 Ti"), f"{m1.data} {m2.data}")
     i0, i1 = c0.count("POST", "/interrupt"), c1.count("POST", "/interrupt")
     end = time.time() + LEASE + 2.5
     while time.time() < end:
@@ -429,6 +446,7 @@ def t_lease(ollama, c0, c1):
 def t_abort_waiting(ollama, c0, c1):
     print("T9 client leaves while waiting for a slot")
     m1 = Acq("A1", multi=True)
+    m1.granted()
     m2 = Acq("A2", multi=True)
     check("two slots granted", m1.granted() and m2.granted())
     body = json.dumps({"label": "A3", "tag": "A3", "multi": True}).encode()
@@ -486,6 +504,7 @@ def t_progress(ollama, c0, c1):
         return next(sl for sl in status()["slots"] if sl["label"] == tag_or_label)
 
     s1 = Acq("S1", multi=True, tag="series", jobs_total=10, jobs_done=0)
+    s1.granted()
     s2 = Acq("S2", multi=True, tag="series", jobs_total=10, jobs_done=0)
     check("both slots of the series granted", s1.granted() and s2.granted())
     st = status()
@@ -502,6 +521,7 @@ def t_progress(ollama, c0, c1):
     beat(s1, jobs_done=True)
     check("a boolean is not a number", slot("S1")["jobs_done"] == 3)
     w1 = Acq("W1", multi=True, tag="waiting", jobs_total=6, jobs_done=0)
+    w1.queued()                                # W1 waits in front of W2
     w2 = Acq("W2", multi=True, tag="plain")
     time.sleep(0.6)
     q = {e["label"]: e for e in status()["queue"]}
@@ -770,6 +790,7 @@ def run_local_settings(src):
               "WARNING settings: ALPAKA_TYPO" in (tmp / "alpaka.log").read_text())
         check("invalid port -> default port stays (proxy answers on 11435)", isinstance(st.get("events"), list))
         a = Acq("S1", multi=True)
+        a.granted()
         b = Acq("S2", multi=True)
         check("slots on both configured instances", a.granted() and b.granted()
               and {a.inst, b.inst} == {"Erste Karte", "Zweite Karte"}, f"{a.data} {b.data}")
